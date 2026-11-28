@@ -1,1 +1,154 @@
 # llm-os
+
+An operating layer for large language models: it looks at the machine it is on,
+decides how a model should run there, and runs it with kernels compiled for that
+exact CPU — offloading layers to a GPU when one is present.
+
+```
+$ llmos plan --preset llama-3.1-8b
+Model        : llama-3.1-8b (8.03B params, 32 layers)
+CPU layers   : 32/32 as q8, 4 threads
+GPU offload  : none (CPU only)
+Context      : 2048 tokens (KV cache 0.25 GiB, f16)
+Memory       : 8.66 GiB RAM
+Est. decode  : ~5.9 tokens/s (upper-bound estimate)
+```
+
+## The idea, and its limits
+
+Generating one token requires reading **every weight of the model once**. On a
+CPU, decode speed is therefore set by memory bandwidth, not by the number of
+cores:
+
+    tokens/s  ≈  memory bandwidth  /  bytes of weights
+
+No software makes a 70B model fast on a laptop — 140 GB of f16 weights cannot
+stream through 50 GB/s of RAM bandwidth more than a few times a minute. What a
+runtime *can* do is attack both sides of that fraction, and that is what llm-os does:
+
+| Lever | How | Effect |
+|---|---|---|
+| Fewer bytes per weight | q8 (9 bits) and q4 (5 bits), including scales block quantization | 3.6–6.4x less to read than f32 |
+| Read them efficiently | integer-SIMD kernels (AVX2, AVX-VNNI/AVX512-VNNI, ARM dotprod) compiled with `-march=native` on first use, OpenMP across cores | ~25–30 GB/s from DRAM on a 4-core VM |
+| Use the fastest memory | put as many layers as fit on the GPU (VRAM is 5–30x faster than RAM), rest on CPU | the planner computes the split |
+| Don't waste memory | memory-mapped weights, one-tensor-at-a-time conversion, f16 KV cache | models bigger than RAM still *run* (streamed from disk, slowly) |
+| Tune the OS | pin to physical cores, keep BLAS threads off the cores the kernels use, mlock, mmap advice, `system/tune-linux.sh` | removes 2–100x slowdowns from contention |
+
+## Measured results
+
+All on a 4-vCPU cloud VM (Xeon, AVX-512/VNNI, ~30–40 GB/s RAM bandwidth, no GPU).
+Numbers vary ±20% run to run on this shared machine.
+
+**Real model — SmolLM2-135M (Llama architecture), vs Hugging Face `transformers`:**
+
+| format | decode tok/s | perplexity (ref 22.89) | KL vs f32 ref | top-1 agreement |
+|---|---|---|---|---|
+| f32 | 23 | 22.89 | 0.00000 | 100% |
+| f16 | 36 | 22.89 | 0.00000 | 100% |
+| **q8** | **61** | 23.02 | 0.004 | 95.5% |
+| q4 | 65 | 28.31 | 0.21 | 78.4% |
+
+f32/f16/q8 produce identical greedy text. **q8 is the default**: 2.6x faster than f32 at
+near-zero quality cost. 4-bit hurts tiny models much more than large ones; on this
+135M model it costs +24% perplexity. Expect a much smaller penalty on 7B+ models,
+but measure your own model (see [Accuracy tests](#tests)).
+
+**Synthetic 836M-parameter model** (`llmos bench --preset bench-1b`):
+
+| format | weights read per token | decode tok/s | vs f32 |
+|---|---|---|---|
+| f32 | 3081 MB | 8.8 | 1.0x |
+| f16 | 1540 MB | 11.9 | 1.4x |
+| q8 | 866 MB | 14–18 | 1.6–2.0x |
+| q4 | 514 MB | 18–21 | 2.1–2.4x |
+
+The bigger the model, the more decoding is purely bandwidth-bound and the closer
+the speedup gets to the byte ratio. On this 4-core VM q4 is partly compute-bound
+(see Roadmap).
+
+**GPU path:** the PyTorch backend (CUDA / ROCm / Apple Metal) is verified against
+`transformers` for f16/q8/q4 and for mixed CPU+GPU layer splits, **but only by running
+it on CPU** — no GPU was available while building this. Run
+`tests/test_real_model.py` on a GPU machine to confirm it there.
+
+## Quick start
+
+```bash
+pip install -e ".[hf]"          # numpy + tokenizers; a C compiler enables native kernels
+pip install torch               # optional: GPU support (CUDA/ROCm/MPS build for your system)
+
+llmos info --measure            # hardware, measured memory bandwidth, kernel status
+
+# Any Llama / Mistral / Qwen2 checkpoint in Hugging Face format:
+huggingface-cli download HuggingFaceTB/SmolLM2-135M --local-dir models/smollm2
+llmos plan models/smollm2
+llmos run  models/smollm2 -p "The three most important inventions are" -n 64
+llmos chat models/smollm2
+
+# Pre-quantize once: smaller on disk, instant load (pure mmap)
+llmos convert models/smollm2 models/smollm2-q8 --quant q8
+llmos run models/smollm2-q8 -p "Hello"
+
+# What would a model do on this machine?
+llmos plan --preset llama-3.1-70b
+llmos bench --preset bench-1b
+```
+
+Useful flags: `--prefer speed|balanced|quality`, `--quant q4`, `--gpu-layers N`,
+`--gpu-quant f16`, `--ctx 8192`, `--threads N`, `--mlock`.
+
+Python API:
+
+```python
+from llmos.engine import Engine
+from llmos.sampler import SamplingParams
+
+eng = Engine.load("models/smollm2", ctx=4096)      # plans automatically
+print(eng.plan.describe())
+r = eng.generate("Once upon a time", 100, SamplingParams(temperature=0.8),
+                 on_text=lambda s: print(s, end="", flush=True))
+print(r.decode_tok_s)
+```
+
+## Supported models
+
+Decoder-only transformers with the Llama layout: **Llama 1/2/3.x** (including Llama 3
+RoPE scaling), **Mistral**, **Qwen2/2.5** (attention biases), tied or untied
+embeddings, grouped-query attention. Weights in safetensors (F32/F16/BF16, sharded or
+not). Other architectures (Qwen3, Gemma, Phi, MoE models) are not supported yet and
+are rejected with a clear error.
+
+## Tests
+
+```bash
+pytest                                                    # 35 tests, no downloads
+LLMOS_TEST_MODEL=models/smollm2 pytest tests/test_real_model.py  # vs transformers (+GPU)
+LLMOS_KERNEL_FLAGS="-O3 -fopenmp" pytest                  # exercise portable C kernels
+```
+
+The core suite checks the engine against an independent reference implementation,
+KV-cache decoding against full recomputation for every format, every native kernel
+against NumPy, checkpoint conversion round-trips, and the planner's decisions.
+
+## Layout
+
+```
+llmos/hardware.py      CPU/RAM/GPU discovery, bandwidth measurement
+llmos/planner.py       quantization + GPU/CPU placement + speed/memory estimates
+llmos/quant.py         q8 / q4 block quantization (MSE-optimal q4 scales)
+llmos/kernels.py       C SIMD/OpenMP kernels compiled on first use; BLAS thread control
+llmos/system.py        core pinning, mmap advice, mlock, thread env
+llmos/tensorfile.py    zero-copy safetensors reader/writer (incl. BF16), llmos checkpoints
+llmos/model.py         Llama-family transformer with per-layer device placement
+llmos/backends/        numpy_backend (CPU) and torch_backend (CUDA/ROCm/MPS)
+llmos/engine.py        load / generate / convert
+system/tune-linux.sh   machine-wide tuning (dry run by default)
+docs/ARCHITECTURE.md   design and roadmap
+```
+
+## Roadmap
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap). Highlights: 512-bit
+AVX-512 kernels (q4 is compute-bound on small core counts), fused GPU dequant+matmul
+kernels, speculative decoding, k-quant style mixed-precision formats, batching
+multiple requests, and a minimal bootable appliance image.

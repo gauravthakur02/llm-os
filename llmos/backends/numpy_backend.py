@@ -2,8 +2,9 @@
 
 Decode (1 token at a time) is a matrix-vector product per weight matrix and is
 memory-bandwidth bound; the native kernels read the weights directly. For
-q8/q4 the integer kernels also win for prefill (many tokens at once). For
-f16/f32 prefill we hand whole slabs to BLAS, which is better at float GEMM.
+q8/q4/f16 the kernels also win for prefill (many tokens at once), since
+expanding weights for BLAS costs more than it saves. Only f32 prefill goes to
+BLAS, which is better at plain float GEMM.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import numpy as np
 from .. import kernels
 from ..quant import GROUP, QTensor, dequantize
 
-KERNEL_MAX_T = 8          # f16/f32: native kernels up to this many tokens, then BLAS
+KERNEL_MAX_T = 8          # f32: native kernel up to this many tokens, then BLAS
 DEQUANT_CHUNK = 1 << 22   # weights per dequantized slab on the BLAS path
 
 
@@ -70,7 +71,7 @@ class NumpyBackend:
     def linear(self, x: np.ndarray, lin: Linear) -> np.ndarray:
         qt = lin.qt
         y = None
-        if x.shape[0] <= KERNEL_MAX_T or qt.kind in ("q8", "q4"):
+        if x.shape[0] <= KERNEL_MAX_T or qt.kind != "f32":
             kernels.set_blas_threads(1)  # keep BLAS's spinning threads off our cores
             y = kernels.matmul(x, qt.kind, qt.data, qt.scales, GROUP)
         else:

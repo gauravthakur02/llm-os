@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from .config import ModelConfig
 from .hardware import GiB, GPUInfo, Hardware
-from .quant import BYTES_PER_WEIGHT
+from .quant import BYTES_PER_WEIGHT, table_kind
 
 RAM_RESERVE = int(0.75 * GiB)    # OS + Python + activations
 VRAM_RESERVE = int(0.6 * GiB)    # CUDA context + workspace
@@ -85,7 +85,7 @@ def _layer_bytes(cfg: ModelConfig, kind: str) -> float:
 
 
 def _head_bytes(cfg: ModelConfig, kind: str) -> float:
-    return cfg.embed_params() * BYTES_PER_WEIGHT[kind]
+    return cfg.embed_params() * BYTES_PER_WEIGHT[table_kind(kind)]
 
 
 def _pick_gpu(hw: Hardware, index: int | None) -> GPUInfo | None:

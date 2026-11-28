@@ -15,7 +15,7 @@ from . import hardware, system
 from .config import ModelConfig
 from .model import Model, hf_weight_shapes
 from .planner import Plan, make_plan
-from .quant import as_qtensor, can_quantize
+from .quant import as_qtensor, can_quantize, table_kind
 from .sampler import Sampler, SamplingParams
 from .tensorfile import Checkpoint, checkpoint_quant, write_safetensors
 from .tokenizer import ByteTokenizer, StreamDecoder, load_tokenizer
@@ -141,13 +141,14 @@ def convert(src_dir: str | Path, dst_dir: str | Path, quant: str,
     names = [n for n in expected if n in ckpt]
     for n in names:
         shape = expected[n]
-        if len(shape) == 2 and can_quantize(shape) and quant in ("q8", "q4"):
-            qmap[n] = quant
+        k = table_kind(quant) if n in ("model.embed_tokens.weight", "lm_head.weight") else quant
+        if len(shape) == 2 and can_quantize(shape) and k in ("q8", "q4"):
+            qmap[n] = k
             shapes[n + ".qscales"] = (np.float32, (shape[0], shape[1] // 32))
-            shapes[n + ".qdata"] = ((np.int8, shape) if quant == "q8"
+            shapes[n + ".qdata"] = ((np.int8, shape) if k == "q8"
                                     else (np.uint8, (shape[0], shape[1] // 2)))
         elif len(shape) == 2:
-            k = "f32" if quant == "f32" else "f16"
+            k = "f32" if k == "f32" else "f16"
             qmap[n] = k
             shapes[n + ".qdata"] = (np.float32 if k == "f32" else np.float16, shape)
         else:

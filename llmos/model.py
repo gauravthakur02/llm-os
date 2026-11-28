@@ -16,7 +16,7 @@ import numpy as np
 from .backends import NumpyBackend, make_gpu_backend
 from .config import ModelConfig
 from .planner import Plan
-from .quant import QTensor, as_qtensor, dequantize
+from .quant import QTensor, as_qtensor, dequantize, table_kind
 
 
 def rope_tables(cfg: ModelConfig, max_seq: int) -> tuple[np.ndarray, np.ndarray]:
@@ -131,7 +131,7 @@ class Model:
             self.gpu.init_rope(cos, sin)
 
         # Embedding table always stays in system RAM; only looked-up rows are touched.
-        self.embed = as_qtensor(src.get("model.embed_tokens.weight"), plan.cpu_quant)
+        self.embed = as_qtensor(src.get("model.embed_tokens.weight"), table_kind(plan.cpu_quant))
 
         self.blocks: list[Block] = []
         L = cfg.num_hidden_layers
@@ -144,7 +144,7 @@ class Model:
                 progress(i + 1, L)
 
         self.head_be = self.gpu if plan.n_gpu_layers else self.cpu
-        head_kind = plan.gpu_quant if plan.n_gpu_layers else plan.cpu_quant
+        head_kind = table_kind(plan.gpu_quant if plan.n_gpu_layers else plan.cpu_quant)
         self.norm = self.head_be.vector(src.get("model.norm.weight"))
         head_src = (self.embed if cfg.tie_word_embeddings or "lm_head.weight" not in src
                     else src.get("lm_head.weight"))
