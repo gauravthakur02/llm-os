@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llmos"
+version = "0.1.0"
+description = "Run large language models as fast as your hardware allows: quantized native CPU kernels, automatic GPU offload."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+hf = ["tokenizers>=0.15"]
+gpu = ["torch>=2.1"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+llmos = "llmos.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["llmos*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
