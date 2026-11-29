@@ -261,15 +261,19 @@ def speculative_generate(model, tokenizer, eos: set[int], ids: list[int], max_ne
 
 
 class HybridDrafter(Drafter):
-    """Prompt lookup when the context has a match (free), otherwise a draft model.
+    """Combine the free prompt-lookup drafter with a draft model.
 
-    The n-gram drafter only helps when output copies the context, but costs
-    nothing; a draft model helps everywhere but costs a forward pass per draft
-    token. Trying the free one first gets most of both."""
+    Greedy: try prompt lookup first (free, and with greedy decoding a copied
+    token is accepted whenever it is the argmax), fall back to the model.
+    Sampling: a deterministic draft is accepted only with probability p(token),
+    while a same-family draft model samples from a distribution close to the
+    target's and is accepted far more often, so the model goes first. Measured
+    on SmolLM2-1.7B: copy task 2.28x vs 1.75x greedy, 1.04x vs 1.79x sampled."""
 
     def __init__(self, ngram: NgramDrafter, model: ModelDrafter):
         super().__init__(k=model.k, adaptive=False)
         self.ngram, self.model = ngram, model
+        self.greedy = model.sampler.p.temperature <= 0
         self.last = None
 
     @property
@@ -285,6 +289,9 @@ class HybridDrafter(Drafter):
         self.last = None
 
     def propose(self, history, k):
+        if not self.greedy:
+            self.last = self.model
+            return self.model.propose(history, min(k, self.model.k))
         drafts, q = self.ngram.propose(history, min(k, self.ngram.k))
         if drafts:
             self.last = self.ngram
