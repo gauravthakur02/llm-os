@@ -29,7 +29,8 @@ runtime *can* do is attack both sides of that fraction, and that is what llm-os 
 | Lever | How | Effect |
 |---|---|---|
 | Fewer bytes per weight | q8 (9 bits) and q4 (5 bits), including scales block quantization | 3.6–6.4x less to read than f32 |
-| Read them efficiently | integer-SIMD kernels (AVX2, AVX-VNNI/AVX512-VNNI, ARM dotprod) compiled with `-march=native` on first use, OpenMP across cores | ~25–30 GB/s from DRAM on a 4-core VM |
+| Read them efficiently | integer-SIMD kernels (AVX-512 VNNI, AVX2/AVX-VNNI, ARM dotprod) compiled with `-march=native` on first use, OpenMP across cores | ~25–30 GB/s from DRAM on a 4-core VM |
+| Read them less often | exact speculative decoding: draft cheaply, verify several tokens per pass | up to 3.2x decode on copy-heavy tasks, ~1.2–1.4x elsewhere |
 | Use the fastest memory | put as many layers as fit on the GPU (VRAM is 5–30x faster than RAM), rest on CPU | the planner computes the split |
 | Don't waste memory | memory-mapped weights, one-tensor-at-a-time conversion, f16 KV cache | models bigger than RAM still *run* (streamed from disk, slowly) |
 | Tune the OS | pin to physical cores, keep BLAS threads off the cores the kernels use, mlock, mmap advice, `system/tune-linux.sh` | removes 2–100x slowdowns from contention |
@@ -70,6 +71,47 @@ the speedup gets to the byte ratio. On this 4-core VM q4 is partly compute-bound
 `transformers` for f16/q8/q4 and for mixed CPU+GPU layer splits, **but only by running
 it on CPU** — no GPU was available while building this. Run
 `tests/test_real_model.py` on a GPU machine to confirm it there.
+
+## Speculative decoding: several tokens per pass over the weights
+
+On a CPU, a decode step spends most of its time waiting for weights to arrive
+from RAM. With the AVX-512 VNNI kernels, checking 4 tokens costs ~1.6–1.8x one
+token and 8 tokens ~2–3x. So llm-os guesses tokens cheaply and verifies them in
+one pass. It uses the speculative-sampling acceptance rule, so **the output is
+exactly what normal decoding would produce**. With greedy decoding it is
+bit-identical, which the tests and the benchmark below check.
+
+SmolLM2-1.7B on the 4-vCPU VM, 96 tokens, draft model SmolLM2-135M (q8):
+
+| task | baseline | `--draft ngram` | `--draft model` | `--draft hybrid` |
+|---|---|---|---|---|
+| greedy, q8: story | 10.6 tok/s | 1.03x | 1.09x | 1.16x |
+| greedy, q8: rewrite a passage | 9.9 tok/s | 2.59x | 1.74x | **2.71x** |
+| greedy, q8: code | 10.4 tok/s | 0.96x | 1.37x | 1.41x |
+| greedy, q4: story | 12.3 tok/s | 0.99x | 1.29x | 1.18x |
+| greedy, q4: rewrite a passage | 11.4 tok/s | 2.87x | 1.84x | **3.24x** (37 tok/s) |
+| greedy, q4: code | 12.6 tok/s | 1.14x | 1.33x | 1.25x |
+| sampled (T=0.7), q8: story | 11.0 tok/s | 1.00x | 1.07x | 1.00x |
+| sampled (T=0.7), q8: rewrite | 9.7 tok/s | 1.04x | 2.11x | 2.12x |
+| sampled (T=0.7), q8: code | 11.0 tok/s | 1.33x | 1.42x | 1.31x |
+
+Run-to-run noise on this shared VM is about ±10%.
+
+- `--draft ngram` (prompt lookup) costs nothing and shines when the output
+  copies the input: summaries, edits, RAG answers, code refactors.
+- `--draft model PATH` uses a small model of the same family. It only pays off
+  when the target is ~10x bigger than the draft: with SmolLM2-360M as the target,
+  the 135M draft *slowed it down* (0.67–1.22x).
+- `--draft hybrid` combines them. Greedy tries prompt lookup first. Under
+  sampling the draft model goes first, because deterministic drafts are accepted
+  only with probability p(token), while the draft model's samples are accepted
+  ~98% of the time on the copy task.
+- `--draft layers` (self-speculation with the model's first half) is included,
+  but it loses everywhere (0.5–0.7x). An untrained early exit predicts poorly.
+
+```bash
+llmos run models/smollm2-1.7b -p "..." --temp 0 --draft hybrid --draft-model models/smollm2-135m
+```
 
 ## Quick start
 
@@ -121,7 +163,7 @@ are rejected with a clear error.
 ## Tests
 
 ```bash
-pytest                                                    # 35 tests, no downloads
+pytest                                                    # 45 tests, no downloads
 LLMOS_TEST_MODEL=models/smollm2 pytest tests/test_real_model.py  # vs transformers (+GPU)
 LLMOS_KERNEL_FLAGS="-O3 -fopenmp" pytest                  # exercise portable C kernels
 ```
@@ -141,14 +183,15 @@ llmos/system.py        core pinning, mmap advice, mlock, thread env
 llmos/tensorfile.py    zero-copy safetensors reader/writer (incl. BF16), llmos checkpoints
 llmos/model.py         Llama-family transformer with per-layer device placement
 llmos/backends/        numpy_backend (CPU) and torch_backend (CUDA/ROCm/MPS)
-llmos/engine.py        load / generate / convert
+llmos/engine.py        load / generate / convert / make_drafter
+llmos/speculative.py   exact speculative decoding and drafters
 system/tune-linux.sh   machine-wide tuning (dry run by default)
 docs/ARCHITECTURE.md   design and roadmap
 ```
 
 ## Roadmap
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap). Highlights: 512-bit
-AVX-512 kernels (q4 is compute-bound on small core counts), fused GPU dequant+matmul
-kernels, speculative decoding, k-quant style mixed-precision formats, batching
-multiple requests, and a minimal bootable appliance image.
+See [docs/CPU_STRATEGY.md](docs/CPU_STRATEGY.md) for the CPU plan and its
+measurements, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap). Next:
+cheaper drafting (Python overhead dominates small draft models), Mixture-of-Experts
+support, sub-4-bit lookup-table kernels, and batching multiple requests.

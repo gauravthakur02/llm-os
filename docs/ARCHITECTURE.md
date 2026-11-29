@@ -86,6 +86,11 @@ finally to pure NumPy if no compiler exists.
 - Activations are quantized to int8 per 32-block on entry, so the inner loop is
   int8 x int8 → int32 (`vpdpbusd` with VNNI, `maddubs`+`madd` on AVX2, `vdotq` on
   ARM), with one float FMA per block.
+- With AVX-512 VNNI, 64 weights go through each instruction. The quantization
+  corrections are folded into the accumulator's initial value: q8 uses
+  unsigned-offset activations with `-128·Σw` per row, q4 uses unsigned weights
+  with `-8·Σx` per token. Tokens are tiled 8/4/2/1, so a weight block is loaded
+  and unpacked once for a whole tile, which keeps speculative verification cheap.
 - q4 weights are used *unsigned* (0..15). The kernel subtracts `8·Σx` per block
   (precomputed while quantizing activations), avoiding sign fix-ups.
 - f16 uses F16C conversion + FMA; f32 is a plain vectorised dot product.
@@ -103,6 +108,24 @@ each call. Combined with the OpenMP pool that made calls up to 100x slower. Deco
 therefore runs every matmul in our kernels with OpenBLAS limited to one thread
 (via `openblas_set_num_threads`, found in `/proc/self/maps`). OpenBLAS gets all
 threads back for f32 prefill.
+
+## Speculative decoding
+
+`speculative.py` implements the speculative-sampling rule. A drafter proposes
+k ≤ 7 tokens with their draft distribution q (one-hot for deterministic
+drafters). The model scores `[pending, d1..dk]` in one pass, and draft i is
+accepted with probability min(1, p/q). The first rejection is replaced by a
+sample from max(p − q, 0), normalized. If every draft is accepted, the last row
+yields a bonus token. The KV cache rolls back by moving `Model.pos`; stale
+entries are overwritten later. Verification batches stay ≤ 8 tokens, where both
+the matmul kernels and attention (computed one query row at a time) are
+bit-identical to single-token decoding.
+
+Drafters: `NgramDrafter` (prompt lookup), `ModelDrafter` (separate small model
+with its own KV cache, re-synced to the longest common prefix each step),
+`LayerSkipDrafter` (a subset of the target's own layers) and `HybridDrafter`.
+Each adapts k by growing it after full acceptance and shrinking it after early
+rejections.
 
 ## GPU backend
 
@@ -123,10 +146,10 @@ streams one tensor at a time, so peak memory is about one f32 tensor.
 ## Roadmap
 
 Performance
-- 512-bit AVX-512/VNNI kernels and multiple rows per iteration: q4 is compute-bound
-  on 4 cores today (~15 GB/s vs ~30 GB/s for q8 from DRAM).
+- Cheaper drafting: per-layer Python glue dominates small draft models (~16 ms per
+  draft token for a 30-layer 135M model); draft trees instead of single sequences.
+- A q4 layout that removes the remaining lane shuffle in the AVX-512 unpack.
 - Fused dequant+GEMV CUDA/Metal kernels instead of expanding q8/q4 to f16 per call.
-- Speculative decoding (small draft model or prompt-lookup), typically 1.5–3x for decode.
 - Continuous batching. Serving several requests shares each weight read, which is
   the biggest win available on bandwidth-bound hardware.
 - Move per-layer Python glue (norm, RoPE, attention) into C to cut the

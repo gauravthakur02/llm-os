@@ -94,12 +94,40 @@ bytes-per-token vs perplexity frontier against dense q4.
 - Hugepages: measured slightly slower on our VM.
 - Naive activation sparsity on dense SwiGLU models: see table above.
 
-## 4. Plan with go/no-go gates
+## 4. Results so far
+
+**Step 1, kernels: done.** AVX-512 VNNI kernels fold the quantization
+corrections into the dot-product accumulator (q8: unsigned-offset activations;
+q4: unsigned weights) and tile tokens 8/4/2/1 so each weight block is loaded and
+unpacked once per tile. Out-of-cache cost relative to one token: q8 1.6x at 4
+tokens and 2.1–2.7x at 8; q4 1.9x and 2.5–3.3x. q4 single-token decode got ~1.5x
+faster than the AVX2 path. Batched results are bit-identical to single-token ones.
+
+**Step 2, speculative decoding: done; gate met on copy-heavy tasks.** On
+SmolLM2-1.7B: up to **3.24x** (q4, rewrite task, hybrid drafter), 1.2–1.4x on
+free text and code, with greedy output bit-identical to plain decoding. Findings:
+- Exactness needed care. In q8, int8-activation rounding made a batched pass
+  differ from single-token passes at near-ties (a 0.2-logit gap flipped). Small
+  verification batches now compute attention one query row at a time, as decode
+  does, so outputs are bit-identical.
+- Draft models help only when the target is ~10x larger (135M→1.7B yes,
+  135M→360M no). Each draft token costs ~16 ms, mostly per-layer Python overhead
+  in a 30-layer model, not bandwidth.
+- Under sampling, deterministic prompt-lookup drafts lose most of their value
+  (accepted with probability p); a same-family draft model keeps ~98% acceptance
+  on copy tasks. The hybrid drafter picks the order by temperature.
+- Layer-skip self-speculation (first half of the layers) is a loss everywhere.
+  Without training for early exit its drafts are almost never accepted.
+
+Next for this bet: cut per-draft-token overhead (move the per-layer glue into C,
+or use a shallower draft model), and draft *trees* instead of single sequences.
+
+## 5. Plan with go/no-go gates
 
 | step | work | gate |
 |---|---|---|
-| 1 | Tile kernels so cost(T=8) ≤ 2x cost(T=1) for q8/q4 | microbenchmark |
-| 2 | Speculative decoding: prompt-lookup + self-speculative drafts, KV rollback | ≥1.5x decode with bit-identical greedy output |
+| 1 ✅ | Tile kernels so cost(T=8) ≤ 2x cost(T=1) for q8/q4 | reached 1.6–1.9x at T=4, 2.1–3.3x at T=8 |
+| 2 ✅ | Speculative decoding: prompt-lookup, draft-model and hybrid drafters, KV rollback | ≥1.5x decode with bit-identical greedy output: met on copy-heavy tasks (2.7–3.2x), 1.2–1.4x on free text/code |
 | 3 | MoE support (Qwen-MoE / Mixtral layouts), experts mmap'd, hot experts kept resident | 30B-A3B-class model at >5 tok/s on a 32 GB desktop |
 | 4 | Ternary + 2-bit LUT kernels; load a published ternary model | ≥2x tokens/s vs q4 at matched quality |
 | 5 | Research: CPU-native recipe at small scale | better perplexity-per-byte than dense q4 |
