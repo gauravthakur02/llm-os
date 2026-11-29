@@ -198,10 +198,11 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--seed", type=int)
         p.add_argument("--mlock", action="store_true", help="pin weights in RAM")
         g = p.add_argument_group("speculative decoding (same output, fewer passes)")
-        g.add_argument("--draft", choices=["ngram", "layers", "model"],
+        g.add_argument("--draft", choices=["ngram", "layers", "model", "hybrid"],
                        help="ngram: prompt lookup; layers: self-speculation; "
-                            "model: small model of the same family")
-        g.add_argument("--draft-model", help="path to the draft model for --draft model")
+                            "model: small model of the same family; "
+                            "hybrid: prompt lookup, falling back to the draft model")
+        g.add_argument("--draft-model", help="draft model path for --draft model/hybrid")
         g.add_argument("--draft-k", type=int, help="initial tokens drafted per step")
         _plan_args(p)
         p.set_defaults(fn=fn)

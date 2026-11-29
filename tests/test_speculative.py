@@ -6,7 +6,8 @@ from llmos.engine import Engine
 from llmos.model import RandomSource
 from llmos.planner import make_plan
 from llmos.sampler import Sampler, SamplingParams
-from llmos.speculative import LayerSkipDrafter, ModelDrafter, NgramDrafter, verify_draft
+from llmos.speculative import (HybridDrafter, LayerSkipDrafter, ModelDrafter, NgramDrafter,
+                               verify_draft)
 from tests.test_core import fake_hw
 
 TINY = PRESETS["test-tiny"]
@@ -63,6 +64,7 @@ def drafters(eng):
         "layers": LayerSkipDrafter(eng.model, [0], GREEDY, k=3),
         "model": ModelDrafter(other.model, GREEDY, k=3),
         "self": ModelDrafter(engine(seed=0).model, GREEDY, k=5),  # perfect drafter
+        "hybrid": HybridDrafter(NgramDrafter(k=4), ModelDrafter(engine(seed=1).model, GREEDY)),
     }
 
 

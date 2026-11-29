@@ -258,3 +258,40 @@ def speculative_generate(model, tokenizer, eos: set[int], ids: list[int], max_ne
         done = emit(nxt)
     t2 = time.perf_counter()
     return out, t1 - t0, t2 - t1, stop, stats
+
+
+class HybridDrafter(Drafter):
+    """Prompt lookup when the context has a match (free), otherwise a draft model.
+
+    The n-gram drafter only helps when output copies the context, but costs
+    nothing; a draft model helps everywhere but costs a forward pass per draft
+    token. Trying the free one first gets most of both."""
+
+    def __init__(self, ngram: NgramDrafter, model: ModelDrafter):
+        super().__init__(k=model.k, adaptive=False)
+        self.ngram, self.model = ngram, model
+        self.last = None
+
+    @property
+    def k(self):  # each part keeps its own adaptive k
+        return max(self.ngram.k, self.model.k)
+
+    @k.setter
+    def k(self, value):
+        pass
+
+    def reset(self):
+        self.model.reset()
+        self.last = None
+
+    def propose(self, history, k):
+        drafts, q = self.ngram.propose(history, min(k, self.ngram.k))
+        if drafts:
+            self.last = self.ngram
+            return drafts, q
+        self.last = self.model
+        return self.model.propose(history, min(k, self.model.k))
+
+    def feedback(self, proposed, accepted):
+        if self.last is not None:
+            self.last.feedback(proposed, accepted)

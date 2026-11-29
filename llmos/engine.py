@@ -142,6 +142,7 @@ def make_drafter(engine: "Engine", kind: str, sampling: SamplingParams | None = 
     kind: "ngram"  prompt lookup (free; best when output copies the context)
           "layers" self-speculation with the first layers + the last one
           "model"  a small model of the same family at ``draft_model``
+          "hybrid" prompt lookup when it finds a match, else the draft model
     """
     from . import speculative as sp
     sampling = sampling or SamplingParams()
@@ -152,13 +153,14 @@ def make_drafter(engine: "Engine", kind: str, sampling: SamplingParams | None = 
         keep = max(1, round(L * (1 - skip_fraction)))
         layers = list(range(keep - 1)) + [L - 1]
         return sp.LayerSkipDrafter(engine.model, layers, sampling, k=k or 3)
-    if kind == "model":
+    if kind in ("model", "hybrid"):
         if draft_model is None:
             raise ValueError("--draft model needs --draft-model PATH")
         d = Engine.load(draft_model, ctx=engine.model.max_seq, pin_cores=False, **load_kw)
         if d.cfg.vocab_size > engine.cfg.vocab_size:
             raise ValueError("draft model vocabulary is larger than the target's")
-        return sp.ModelDrafter(d.model, sampling, k=k or 4)
+        md = sp.ModelDrafter(d.model, sampling, k=k or 4)
+        return md if kind == "model" else sp.HybridDrafter(sp.NgramDrafter(k=k or 6), md)
     raise ValueError(f"unknown drafter {kind!r}")
 
 
