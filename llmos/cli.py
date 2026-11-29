@@ -86,20 +86,35 @@ def _sampling(a):
 
 
 def _stats(r) -> str:
+    spec = ""
+    if r.spec is not None:
+        spec = (f" | speculative: {r.spec.acceptance:.0%} of drafts accepted, "
+                f"{len(r.tokens) / max(1, r.spec.passes):.2f} tokens/pass")
     return (f"[{r.prompt_tokens} prompt tokens @ {r.prefill_tok_s:.1f} tok/s | "
-            f"{len(r.tokens)} generated @ {r.decode_tok_s:.1f} tok/s | stop: {r.stop_reason}]")
+            f"{len(r.tokens)} generated @ {r.decode_tok_s:.1f} tok/s{spec} | "
+            f"stop: {r.stop_reason}]")
+
+
+def _drafter(a, eng):
+    if not a.draft:
+        return None
+    from .engine import make_drafter
+    return make_drafter(eng, a.draft, _sampling(a), k=a.draft_k, draft_model=a.draft_model,
+                        use_gpu=False if a.gpu_layers == 0 else True)
 
 
 def cmd_run(a) -> None:
     eng = _load(a)
+    drafter = _drafter(a, eng)
     prompt = a.prompt if a.prompt is not None else sys.stdin.read()
-    r = eng.generate(prompt, a.max_tokens, _sampling(a),
+    r = eng.generate(prompt, a.max_tokens, _sampling(a), drafter=drafter,
                      on_text=lambda s: (sys.stdout.write(s), sys.stdout.flush()))
     print("\n" + _stats(r), file=sys.stderr)
 
 
 def cmd_chat(a) -> None:
     eng = _load(a)
+    drafter = _drafter(a, eng)
     transcript = ""
     print("Type a message (Ctrl-D to quit).", file=sys.stderr)
     while True:
@@ -109,7 +124,7 @@ def cmd_chat(a) -> None:
             print()
             return
         transcript += f"User: {msg}\nAssistant:"
-        r = eng.generate(transcript, a.max_tokens, _sampling(a),
+        r = eng.generate(transcript, a.max_tokens, _sampling(a), drafter=drafter,
                          on_text=lambda s: (sys.stdout.write(s), sys.stdout.flush()))
         transcript += r.text + "\n"
         print("\n" + _stats(r), file=sys.stderr)
@@ -182,6 +197,12 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--repeat-penalty", type=float, default=1.1)
         p.add_argument("--seed", type=int)
         p.add_argument("--mlock", action="store_true", help="pin weights in RAM")
+        g = p.add_argument_group("speculative decoding (same output, fewer passes)")
+        g.add_argument("--draft", choices=["ngram", "layers", "model"],
+                       help="ngram: prompt lookup; layers: self-speculation; "
+                            "model: small model of the same family")
+        g.add_argument("--draft-model", help="path to the draft model for --draft model")
+        g.add_argument("--draft-k", type=int, help="initial tokens drafted per step")
         _plan_args(p)
         p.set_defaults(fn=fn)
 

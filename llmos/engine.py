@@ -31,6 +31,7 @@ class GenerationResult:
     prefill_s: float
     decode_s: float
     stop_reason: str
+    spec: object = None  # SpecStats when speculative decoding was used
 
     @property
     def prefill_tok_s(self) -> float:
@@ -83,7 +84,9 @@ class Engine:
     def generate(self, prompt: str | list[int], max_new_tokens: int = 128,
                  sampling: SamplingParams | None = None,
                  on_text: Callable[[str], None] | None = None,
-                 ignore_eos: bool = False) -> GenerationResult:
+                 ignore_eos: bool = False, drafter=None) -> GenerationResult:
+        """Generate text. With a ``drafter`` (see ``make_drafter``) decoding is
+        speculative: same output distribution, fewer passes over the weights."""
         sampler = Sampler(sampling or SamplingParams())
         ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else list(prompt)
         if not ids:
@@ -94,6 +97,14 @@ class Engine:
         if budget <= 0:
             raise ValueError(f"prompt is {len(ids)} tokens; context is {m.max_seq}")
         max_new_tokens = min(max_new_tokens, budget)
+
+        if drafter is not None:
+            from .speculative import speculative_generate
+            out, pre_s, dec_s, stop, stats = speculative_generate(
+                m, self.tokenizer, set(self.cfg.eos_token_id), ids, max_new_tokens, sampler,
+                drafter, on_text, ignore_eos)
+            return GenerationResult(self.tokenizer.decode(out), out, len(ids), pre_s, dec_s,
+                                    stop, stats)
 
         t0 = time.perf_counter()
         for i in range(0, len(ids), PREFILL_CHUNK):
@@ -121,6 +132,34 @@ class Engine:
             tok = sampler(logits[-1], history)
         t2 = time.perf_counter()
         return GenerationResult(self.tokenizer.decode(out), out, len(ids), t1 - t0, t2 - t1, stop)
+
+
+def make_drafter(engine: "Engine", kind: str, sampling: SamplingParams | None = None,
+                 k: int | None = None, draft_model: str | Path | None = None,
+                 skip_fraction: float = 0.5, **load_kw):
+    """Build a drafter for speculative decoding.
+
+    kind: "ngram"  prompt lookup (free; best when output copies the context)
+          "layers" self-speculation with the first layers + the last one
+          "model"  a small model of the same family at ``draft_model``
+    """
+    from . import speculative as sp
+    sampling = sampling or SamplingParams()
+    if kind == "ngram":
+        return sp.NgramDrafter(k=k or 6)
+    if kind == "layers":
+        L = engine.cfg.num_hidden_layers
+        keep = max(1, round(L * (1 - skip_fraction)))
+        layers = list(range(keep - 1)) + [L - 1]
+        return sp.LayerSkipDrafter(engine.model, layers, sampling, k=k or 3)
+    if kind == "model":
+        if draft_model is None:
+            raise ValueError("--draft model needs --draft-model PATH")
+        d = Engine.load(draft_model, ctx=engine.model.max_seq, pin_cores=False, **load_kw)
+        if d.cfg.vocab_size > engine.cfg.vocab_size:
+            raise ValueError("draft model vocabulary is larger than the target's")
+        return sp.ModelDrafter(d.model, sampling, k=k or 4)
+    raise ValueError(f"unknown drafter {kind!r}")
 
 
 def convert(src_dir: str | Path, dst_dir: str | Path, quant: str,

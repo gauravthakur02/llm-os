@@ -55,7 +55,9 @@ int llmos_get_threads(void) {
 }
 
 const char *llmos_simd(void) {
-#if defined(__AVX2__) && defined(__FMA__) && (defined(__AVXVNNI__) || \
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && !defined(LLMOS_NO_512)
+    return "avx512+vnni";
+#elif defined(__AVX2__) && defined(__FMA__) && (defined(__AVXVNNI__) || \
     (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
     return "avx2+vnni";
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -210,6 +212,175 @@ static float dot_q4(const uint8_t *w, const float *ws, const int8_t *x, const fl
 #endif
 }
 
+#if defined(__AVX2__) && defined(__FMA__)
+/* Token tiling for batches (prefill, speculative verification): each weight
+   block is loaded and unpacked once and applied to TT tokens whose accumulators
+   stay in registers. Decode (T = 1) keeps the single-token path. */
+#define TT 4
+static void tile_q8(const int8_t *w, const float *ws, const int8_t *const *x,
+                    const float *const *xs, int64_t nb, float *out) {
+    __m256 acc[TT];
+    for (int t = 0; t < TT; t++) acc[t] = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; b++) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *)(w + b * QK));
+        const __m256i aw = _mm256_sign_epi8(wv, wv);
+        const float s = ws[b];
+        for (int t = 0; t < TT; t++) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *)(x[t] + b * QK));
+            const __m256 d = dot32_u8i8(aw, _mm256_sign_epi8(xv, wv));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s * xs[t][b]), d, acc[t]);
+        }
+    }
+    for (int t = 0; t < TT; t++) out[t] = hsum256(acc[t]);
+}
+
+static void tile_q4(const uint8_t *w, const float *ws, const int8_t *const *x,
+                    const float *const *xs, const float *const *xsum, int64_t nb, float *out) {
+    const __m256i lowmask = _mm256_set1_epi8(0x0F);
+    __m256 acc[TT];
+    float corr[TT];
+    for (int t = 0; t < TT; t++) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.0f; }
+    for (int64_t b = 0; b < nb; b++) {
+        const __m128i p = _mm_loadu_si128((const __m128i *)(w + b * (QK / 2)));
+        const __m256i wv = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(p, 4), p), lowmask);
+        const float s = ws[b];
+        for (int t = 0; t < TT; t++) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *)(x[t] + b * QK));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(s * xs[t][b]), dot32_u8i8(wv, xv), acc[t]);
+            corr[t] += s * xsum[t][b];
+        }
+    }
+    for (int t = 0; t < TT; t++) out[t] = hsum256(acc[t]) - 8.0f * corr[t];
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && !defined(LLMOS_NO_512)
+#define HAVE_512 1
+/* AVX-512 VNNI path: 64 weights (two blocks) per instruction. The per-block
+   corrections are folded into the dpbusd accumulator's starting value:
+     q8: activations offset to unsigned (x + 128); start = -128 * sum(w), once per row
+     q4: weights used unsigned (w + 8);           start = -8 * sum(x), once per token
+   so the per-token inner loop is load, dpbusd, cvt, mul, fma. */
+static inline __m512 pair_bcast(const float *p) {  /* [p0 x 8, p1 x 8] */
+    const __m512i idx = _mm512_set_epi32(1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    return _mm512_permutexvar_ps(idx, _mm512_castps128_ps512(
+        _mm_castpd_ps(_mm_load_sd((const double *)p))));
+}
+
+#define DEF_TILE512_Q8(N)                                                                  \
+static void tile512_q8_##N(const int8_t *w, const float *ws, const uint8_t *const *xu,    \
+                           const float *const *xsv, int64_t nbp, float *out) {             \
+    __m512 acc[N];                                                                         \
+    for (int t = 0; t < N; t++) acc[t] = _mm512_setzero_ps();                              \
+    const __m512i ones = _mm512_set1_epi8(1);                                              \
+    for (int64_t bp = 0; bp < nbp; bp++) {                                                 \
+        const __m512i wv = _mm512_loadu_si512((const void *)(w + bp * 64));               \
+        const __m512i sw = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, wv);          \
+        const __m512i start = _mm512_sub_epi32(_mm512_setzero_si512(),                     \
+                                               _mm512_slli_epi32(sw, 7));                  \
+        const __m512 s = pair_bcast(ws + 2 * bp);                                          \
+        for (int t = 0; t < N; t++) {                                                      \
+            const __m512i d = _mm512_dpbusd_epi32(                                         \
+                start, _mm512_loadu_si512((const void *)(xu[t] + bp * 64)), wv);           \
+            acc[t] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(d),                  \
+                                     _mm512_loadu_ps(xsv[t] + bp * 16)), s, acc[t]);       \
+        }                                                                                  \
+    }                                                                                      \
+    for (int t = 0; t < N; t++) out[t] = _mm512_reduce_add_ps(acc[t]);                     \
+}
+
+#define DEF_TILE512_Q4(N)                                                                  \
+static void tile512_q4_##N(const uint8_t *w, const float *ws, const int8_t *const *xq,    \
+                           const float *const *xsv, const int32_t *const *nx8,             \
+                           int64_t nbp, float *out) {                                      \
+    __m512 acc[N];                                                                         \
+    for (int t = 0; t < N; t++) acc[t] = _mm512_setzero_ps();                              \
+    const __m256i m = _mm256_set1_epi8(0x0F);                                              \
+    for (int64_t bp = 0; bp < nbp; bp++) {                                                 \
+        const __m256i p = _mm256_loadu_si256((const __m256i *)(w + bp * 32));             \
+        const __m256i lo = _mm256_and_si256(p, m);                                         \
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(p, 4), m);                   \
+        const __m512i v = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);           \
+        const __m512i wv = _mm512_shuffle_i64x2(v, v, _MM_SHUFFLE(3, 1, 2, 0));            \
+        const __m512 s = pair_bcast(ws + 2 * bp);                                          \
+        for (int t = 0; t < N; t++) {                                                      \
+            const __m512i d = _mm512_dpbusd_epi32(                                         \
+                _mm512_loadu_si512((const void *)(nx8[t] + bp * 16)), wv,                  \
+                _mm512_loadu_si512((const void *)(xq[t] + bp * 64)));                      \
+            acc[t] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(d),                  \
+                                     _mm512_loadu_ps(xsv[t] + bp * 16)), s, acc[t]);       \
+        }                                                                                  \
+    }                                                                                      \
+    for (int t = 0; t < N; t++) out[t] = _mm512_reduce_add_ps(acc[t]);                     \
+}
+
+DEF_TILE512_Q8(1) DEF_TILE512_Q8(2) DEF_TILE512_Q8(4) DEF_TILE512_Q8(8)
+DEF_TILE512_Q4(1) DEF_TILE512_Q4(2) DEF_TILE512_Q4(4) DEF_TILE512_Q4(8)
+
+static void qmatmul512(int kind, const void *W, const float *S, const int8_t *xq,
+                       const float *xs, float *Y, int64_t n_out, int64_t n_in, int64_t T) {
+    const int64_t nb = n_in / QK, nbp = nb / 2;
+    /* per-token data shared by every weight row */
+    float *xsv = (float *)malloc((size_t)(T * nbp * 16) * sizeof(float));
+    uint8_t *xu = NULL;
+    int32_t *nx8 = NULL;
+    for (int64_t t = 0; t < T; t++)
+        for (int64_t bp = 0; bp < nbp; bp++)
+            for (int i = 0; i < 16; i++)
+                xsv[(t * nbp + bp) * 16 + i] = xs[t * nb + 2 * bp + (i >= 8)];
+    if (kind == 8) {
+        xu = (uint8_t *)malloc((size_t)(T * n_in));
+        for (int64_t i = 0; i < T * n_in; i++) xu[i] = (uint8_t)(xq[i] + 128);
+    } else {
+        nx8 = (int32_t *)malloc((size_t)(T * nbp * 16) * sizeof(int32_t));
+        for (int64_t t = 0; t < T; t++)
+            for (int64_t l = 0; l < nbp * 16; l++) {
+                const int8_t *q = xq + t * n_in + 4 * l;
+                nx8[t * nbp * 16 + l] = -8 * ((int32_t)q[0] + q[1] + q[2] + q[3]);
+            }
+    }
+    const int64_t row_bytes = kind == 8 ? n_in : n_in / 2;
+    #pragma omp parallel for schedule(static)
+    for (int64_t o = 0; o < n_out; o++) {
+        const uint8_t *w = (const uint8_t *)W + o * row_bytes;
+        const float *ws = S + o * nb;
+        for (int64_t t0 = 0; t0 < T;) {
+            const int64_t r = T - t0;
+            /* tiles of 8/4/2/1 tokens; 3 or 7 tokens run as a padded 4 or 8 tile */
+            const int n = r >= 7 ? 8 : r >= 3 ? 4 : (int)r;
+            const uint8_t *xp[8];
+            const float *sp[8];
+            const int32_t *cp[8];
+            float out[8];
+            for (int t = 0; t < n; t++) {
+                const int64_t tt = t0 + t < T ? t0 + t : T - 1;
+                xp[t] = kind == 8 ? xu + tt * n_in : (const uint8_t *)(xq + tt * n_in);
+                sp[t] = xsv + tt * nbp * 16;
+                cp[t] = kind == 8 ? NULL : nx8 + tt * nbp * 16;
+            }
+            if (kind == 8) {
+                const int8_t *wq = (const int8_t *)w;
+                if (n == 8) tile512_q8_8(wq, ws, xp, sp, nbp, out);
+                else if (n == 4) tile512_q8_4(wq, ws, xp, sp, nbp, out);
+                else if (n == 2) tile512_q8_2(wq, ws, xp, sp, nbp, out);
+                else tile512_q8_1(wq, ws, xp, sp, nbp, out);
+            } else {
+                const int8_t *const *xs8 = (const int8_t *const *)xp;
+                if (n == 8) tile512_q4_8(w, ws, xs8, sp, cp, nbp, out);
+                else if (n == 4) tile512_q4_4(w, ws, xs8, sp, cp, nbp, out);
+                else if (n == 2) tile512_q4_2(w, ws, xs8, sp, cp, nbp, out);
+                else tile512_q4_1(w, ws, xs8, sp, cp, nbp, out);
+            }
+            for (int t = 0; t < n && t0 + t < T; t++) Y[(t0 + t) * n_out + o] = out[t];
+            t0 += n;
+        }
+    }
+    free(xsv);
+    free(xu);
+    free(nx8);
+}
+#endif
+
 /* Y[t, o] = W[o, :] . X[t, :] for quantized W (kind 8 = q8, 4 = q4) */
 static void qmatmul(int kind, const void *W, const float *S, const float *X, float *Y,
                     int64_t n_out, int64_t n_in, int64_t T) {
@@ -219,7 +390,38 @@ static void qmatmul(int kind, const void *W, const float *S, const float *X, flo
     float *xsum = xs + T * nb;
     for (int64_t t = 0; t < T; t++)
         quantize_row(X + t * n_in, xq + t * n_in, xs + t * nb, xsum + t * nb, n_in);
+#ifdef HAVE_512
+    if (nb % 2 == 0) {
+        qmatmul512(kind, W, S, xq, xs, Y, n_out, n_in, T);
+        free(xq);
+        free(xs);
+        return;
+    }
+#endif
     const int64_t row_bytes = kind == 8 ? n_in : n_in / 2;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(LLMOS_NO_TILE)
+    if (T >= 2) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t o = 0; o < n_out; o++) {
+            const uint8_t *w = (const uint8_t *)W + o * row_bytes;
+            for (int64_t t0 = 0; t0 < T; t0 += TT) {
+                const int8_t *xp[TT];
+                const float *sp[TT], *mp[TT];
+                float out[TT];
+                for (int t = 0; t < TT; t++) {  /* pad a short last tile by repeating */
+                    const int64_t tt = t0 + t < T ? t0 + t : T - 1;
+                    xp[t] = xq + tt * n_in; sp[t] = xs + tt * nb; mp[t] = xsum + tt * nb;
+                }
+                if (kind == 8) tile_q8((const int8_t *)w, S + o * nb, xp, sp, nb, out);
+                else tile_q4(w, S + o * nb, xp, sp, mp, nb, out);
+                for (int t = 0; t < TT && t0 + t < T; t++) Y[(t0 + t) * n_out + o] = out[t];
+            }
+        }
+        free(xq);
+        free(xs);
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for (int64_t o = 0; o < n_out; o++) {
         const uint8_t *w = (const uint8_t *)W + o * row_bytes;

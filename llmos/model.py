@@ -158,14 +158,25 @@ class Model:
         ids = np.asarray(tokens, dtype=np.int64)
         return dequantize(self.embed, ids)
 
-    def forward(self, tokens, all_logits: bool = False) -> np.ndarray:
-        """Run tokens at the current position; returns logits (T or 1, vocab)."""
+    def rollback(self, pos: int) -> None:
+        """Forget everything from position ``pos`` on. KV entries past it are
+        simply overwritten later, so this is free."""
+        if not 0 <= pos <= self.pos:
+            raise ValueError(f"cannot roll back to {pos} from {self.pos}")
+        self.pos = pos
+
+    def forward(self, tokens, all_logits: bool = False, layers=None) -> np.ndarray:
+        """Run tokens at the current position; returns logits (T or 1, vocab).
+
+        ``layers`` (indices) runs only those blocks: a cheap approximate model
+        used for self-speculative drafting."""
         T = len(tokens)
         if self.pos + T > self.max_seq:
             raise ValueError(f"context full ({self.max_seq} tokens)")
         x = self.embed_tokens(tokens)
         cur = self.cpu
-        for blk in self.blocks:
+        blocks = self.blocks if layers is None else [self.blocks[i] for i in layers]
+        for blk in blocks:
             if blk.be is not cur:
                 x = blk.be.from_numpy(cur.to_numpy(x))
                 cur = blk.be
