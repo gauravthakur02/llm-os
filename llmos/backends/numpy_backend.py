@@ -107,6 +107,18 @@ class NumpyBackend:
         cache.v[:, pos:L] = v.reshape(T, n_kv, hd).transpose(1, 0, 2)
         K = cache.k[:, :L].astype(np.float32)          # (n_kv, L, hd)
         V = cache.v[:, :L].astype(np.float32)
+        if 1 < T <= KERNEL_MAX_T:
+            # Small batches (speculative verification) attend one query at a time,
+            # exactly as decode does, so results are bit-identical to decoding the
+            # same tokens one by one (BLAS uses different code for 1 vs many rows).
+            return np.concatenate([self._attend(q[t:t + 1], K[:, :pos + t + 1],
+                                                V[:, :pos + t + 1], pos + t) for t in range(T)])
+        return self._attend(q, K, V, pos)
+
+    def _attend(self, q: np.ndarray, K: np.ndarray, V: np.ndarray, pos: int) -> np.ndarray:
+        T, n_heads, hd = q.shape
+        n_kv = K.shape[0]
+        L = pos + T
         rep = n_heads // n_kv
         qh = q.reshape(T, n_kv, rep, hd).transpose(1, 2, 0, 3)  # (n_kv, rep, T, hd)
         s = np.matmul(qh, K[:, None].transpose(0, 1, 3, 2)) * np.float32(1.0 / math.sqrt(hd))

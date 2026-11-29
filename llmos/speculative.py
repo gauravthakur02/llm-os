@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .backends.numpy_backend import KERNEL_MAX_T
 from .sampler import Sampler, SamplingParams
 from .tokenizer import StreamDecoder
 
@@ -44,7 +45,7 @@ class Drafter:
     """Proposes up to k next tokens. ``q`` gives the distribution each draft was
     sampled from (None = deterministic proposals, i.e. one-hot q)."""
 
-    def __init__(self, k: int = 4, adaptive: bool = True, k_max: int = 8):
+    def __init__(self, k: int = 4, adaptive: bool = True, k_max: int = 7):
         self.k, self.k_max, self.adaptive = k, k_max, adaptive
 
     def propose(self, history: list[int], k: int) -> tuple[list[int], list[np.ndarray] | None]:
@@ -221,7 +222,9 @@ def speculative_generate(model, tokenizer, eos: set[int], ids: list[int], max_ne
     done = emit(pending)
     while not done:
         # the pending token (already emitted) is not yet in the KV cache
-        room = min(max_new_tokens - len(out), model.max_seq - model.pos - 1)
+        # pending + drafts <= KERNEL_MAX_T keeps verification on the exact
+        # per-row path, so greedy output is bit-identical to plain decoding
+        room = min(max_new_tokens - len(out), model.max_seq - model.pos - 1, KERNEL_MAX_T - 1)
         k = min(drafter.k, room)
         td = time.perf_counter()
         drafts, qs = drafter.propose(history, k) if k > 0 else ([], None)
