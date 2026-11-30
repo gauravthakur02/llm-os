@@ -317,33 +317,73 @@ static void tile512_q4_##N(const uint8_t *w, const float *ws, const int8_t *cons
 DEF_TILE512_Q8(1) DEF_TILE512_Q8(2) DEF_TILE512_Q8(4) DEF_TILE512_Q8(8)
 DEF_TILE512_Q4(1) DEF_TILE512_Q4(2) DEF_TILE512_Q4(4) DEF_TILE512_Q4(8)
 
-static void qmatmul512(int kind, const void *W, const float *S, const int8_t *xq,
-                       const float *xs, float *Y, int64_t n_out, int64_t n_in, int64_t T) {
-    const int64_t nb = n_in / QK, nbp = nb / 2;
-    /* per-token data shared by every weight row */
-    float *xsv = (float *)malloc((size_t)(T * nbp * 16) * sizeof(float));
-    uint8_t *xu = NULL;
-    int32_t *nx8 = NULL;
+#endif
+
+/* ---- shared machinery: activations are prepared once, then any number of
+   weight rows are applied to them ---------------------------------------- */
+typedef struct {
+    int64_t T, n_in, nb;
+    int8_t *xq;           /* int8 activations (T, n_in) */
+    float *xs, *xsum;     /* per-block scale and scale * sum(q), (T, nb) */
+#ifdef HAVE_512
+    int use512;
+    uint8_t *xu;          /* q8: unsigned-offset activations */
+    float *xsv;           /* per block pair: [s0 x8, s1 x8] */
+    int32_t *nx8;         /* q4: -8 * lane sums of x */
+#endif
+} prep_t;
+
+static void prep_init(prep_t *p, int kind, const float *X, int64_t T, int64_t n_in) {
+    const int64_t nb = n_in / QK;
+    p->T = T; p->n_in = n_in; p->nb = nb;
+    p->xq = (int8_t *)malloc((size_t)(T * n_in));
+    p->xs = (float *)malloc((size_t)(2 * T * nb) * sizeof(float));
+    p->xsum = p->xs + T * nb;
     for (int64_t t = 0; t < T; t++)
-        for (int64_t bp = 0; bp < nbp; bp++)
-            for (int i = 0; i < 16; i++)
-                xsv[(t * nbp + bp) * 16 + i] = xs[t * nb + 2 * bp + (i >= 8)];
-    if (kind == 8) {
-        xu = (uint8_t *)malloc((size_t)(T * n_in));
-        for (int64_t i = 0; i < T * n_in; i++) xu[i] = (uint8_t)(xq[i] + 128);
-    } else {
-        nx8 = (int32_t *)malloc((size_t)(T * nbp * 16) * sizeof(int32_t));
+        quantize_row(X + t * n_in, p->xq + t * n_in, p->xs + t * nb, p->xsum + t * nb, n_in);
+#ifdef HAVE_512
+    p->use512 = nb % 2 == 0;
+    p->xu = NULL; p->xsv = NULL; p->nx8 = NULL;
+    if (p->use512) {
+        const int64_t nbp = nb / 2;
+        p->xsv = (float *)malloc((size_t)(T * nbp * 16) * sizeof(float));
         for (int64_t t = 0; t < T; t++)
-            for (int64_t l = 0; l < nbp * 16; l++) {
-                const int8_t *q = xq + t * n_in + 4 * l;
-                nx8[t * nbp * 16 + l] = -8 * ((int32_t)q[0] + q[1] + q[2] + q[3]);
-            }
+            for (int64_t bp = 0; bp < nbp; bp++)
+                for (int i = 0; i < 16; i++)
+                    p->xsv[(t * nbp + bp) * 16 + i] = p->xs[t * nb + 2 * bp + (i >= 8)];
+        if (kind == 8) {
+            p->xu = (uint8_t *)malloc((size_t)(T * n_in));
+            for (int64_t i = 0; i < T * n_in; i++) p->xu[i] = (uint8_t)(p->xq[i] + 128);
+        } else {
+            p->nx8 = (int32_t *)malloc((size_t)(T * nbp * 16) * sizeof(int32_t));
+            for (int64_t t = 0; t < T; t++)
+                for (int64_t l = 0; l < nbp * 16; l++) {
+                    const int8_t *q = p->xq + t * n_in + 4 * l;
+                    p->nx8[t * nbp * 16 + l] = -8 * ((int32_t)q[0] + q[1] + q[2] + q[3]);
+                }
+        }
     }
-    const int64_t row_bytes = kind == 8 ? n_in : n_in / 2;
-    #pragma omp parallel for schedule(static)
-    for (int64_t o = 0; o < n_out; o++) {
-        const uint8_t *w = (const uint8_t *)W + o * row_bytes;
-        const float *ws = S + o * nb;
+#endif
+}
+
+static void prep_free(prep_t *p) {
+    free(p->xq);
+    free(p->xs);
+#ifdef HAVE_512
+    free(p->xu);
+    free(p->xsv);
+    free(p->nx8);
+#endif
+}
+
+/* One weight row against all T prepared tokens: y[t * y_stride] = w . x_t.
+   The weight row is loaded once per tile of tokens. */
+static void row_out(int kind, const uint8_t *w, const float *ws, const prep_t *p,
+                    float *y, int64_t y_stride) {
+    const int64_t T = p->T, n_in = p->n_in, nb = p->nb;
+#ifdef HAVE_512
+    if (p->use512) {
+        const int64_t nbp = nb / 2;
         for (int64_t t0 = 0; t0 < T;) {
             const int64_t r = T - t0;
             /* tiles of 8/4/2/1 tokens; 3 or 7 tokens run as a padded 4 or 8 tile */
@@ -354,9 +394,9 @@ static void qmatmul512(int kind, const void *W, const float *S, const int8_t *xq
             float out[8];
             for (int t = 0; t < n; t++) {
                 const int64_t tt = t0 + t < T ? t0 + t : T - 1;
-                xp[t] = kind == 8 ? xu + tt * n_in : (const uint8_t *)(xq + tt * n_in);
-                sp[t] = xsv + tt * nbp * 16;
-                cp[t] = kind == 8 ? NULL : nx8 + tt * nbp * 16;
+                xp[t] = kind == 8 ? p->xu + tt * n_in : (const uint8_t *)(p->xq + tt * n_in);
+                sp[t] = p->xsv + tt * nbp * 16;
+                cp[t] = kind == 8 ? NULL : p->nx8 + tt * nbp * 16;
             }
             if (kind == 8) {
                 const int8_t *wq = (const int8_t *)w;
@@ -371,68 +411,102 @@ static void qmatmul512(int kind, const void *W, const float *S, const int8_t *xq
                 else if (n == 2) tile512_q4_2(w, ws, xs8, sp, cp, nbp, out);
                 else tile512_q4_1(w, ws, xs8, sp, cp, nbp, out);
             }
-            for (int t = 0; t < n && t0 + t < T; t++) Y[(t0 + t) * n_out + o] = out[t];
+            for (int t = 0; t < n && t0 + t < T; t++) y[(t0 + t) * y_stride] = out[t];
             t0 += n;
         }
+        return;
     }
-    free(xsv);
-    free(xu);
-    free(nx8);
-}
 #endif
+#if defined(__AVX2__) && defined(__FMA__) && !defined(LLMOS_NO_TILE)
+    if (T >= 2) {
+        for (int64_t t0 = 0; t0 < T; t0 += TT) {
+            const int8_t *xp[TT];
+            const float *sp[TT], *mp[TT];
+            float out[TT];
+            for (int t = 0; t < TT; t++) {  /* pad a short last tile by repeating */
+                const int64_t tt = t0 + t < T ? t0 + t : T - 1;
+                xp[t] = p->xq + tt * n_in; sp[t] = p->xs + tt * nb; mp[t] = p->xsum + tt * nb;
+            }
+            if (kind == 8) tile_q8((const int8_t *)w, ws, xp, sp, nb, out);
+            else tile_q4(w, ws, xp, sp, mp, nb, out);
+            for (int t = 0; t < TT && t0 + t < T; t++) y[(t0 + t) * y_stride] = out[t];
+        }
+        return;
+    }
+#endif
+    for (int64_t t = 0; t < T; t++)
+        y[t * y_stride] = kind == 8
+            ? dot_q8((const int8_t *)w, ws, p->xq + t * n_in, p->xs + t * nb, nb)
+            : dot_q4(w, ws, p->xq + t * n_in, p->xs + t * nb, p->xsum + t * nb, nb);
+}
 
 /* Y[t, o] = W[o, :] . X[t, :] for quantized W (kind 8 = q8, 4 = q4) */
 static void qmatmul(int kind, const void *W, const float *S, const float *X, float *Y,
                     int64_t n_out, int64_t n_in, int64_t T) {
+    prep_t p;
+    prep_init(&p, kind, X, T, n_in);
+    const int64_t row_bytes = kind == 8 ? n_in : n_in / 2, nb = n_in / QK;
+    #pragma omp parallel for schedule(static)
+    for (int64_t o = 0; o < n_out; o++)
+        row_out(kind, (const uint8_t *)W + o * row_bytes, S + o * nb, &p, Y + o, n_out);
+    prep_free(&p);
+}
+
+/* q4 quantization with the MSE-optimal scale search of quant.py, in C.
+   For each 32-weight block, try scale = amax / div for each candidate divisor
+   and keep the one with the lowest squared error (ties keep the earlier one). */
+void llmos_quantize_q4(const float *w, int64_t rows, int64_t n_in, const double *divs,
+                       int ndiv, uint8_t *data, float *scales) {
     const int64_t nb = n_in / QK;
-    int8_t *xq = (int8_t *)malloc((size_t)(T * n_in));
-    float *xs = (float *)malloc((size_t)(2 * T * nb) * sizeof(float));
-    float *xsum = xs + T * nb;
-    for (int64_t t = 0; t < T; t++)
-        quantize_row(X + t * n_in, xq + t * n_in, xs + t * nb, xsum + t * nb, n_in);
-#ifdef HAVE_512
-    if (nb % 2 == 0) {
-        qmatmul512(kind, W, S, xq, xs, Y, n_out, n_in, T);
-        free(xq);
-        free(xs);
-        return;
-    }
-#endif
-    const int64_t row_bytes = kind == 8 ? n_in : n_in / 2;
-#if defined(__AVX2__) && defined(__FMA__) && !defined(LLMOS_NO_TILE)
-    if (T >= 2) {
-        #pragma omp parallel for schedule(static)
-        for (int64_t o = 0; o < n_out; o++) {
-            const uint8_t *w = (const uint8_t *)W + o * row_bytes;
-            for (int64_t t0 = 0; t0 < T; t0 += TT) {
-                const int8_t *xp[TT];
-                const float *sp[TT], *mp[TT];
-                float out[TT];
-                for (int t = 0; t < TT; t++) {  /* pad a short last tile by repeating */
-                    const int64_t tt = t0 + t < T ? t0 + t : T - 1;
-                    xp[t] = xq + tt * n_in; sp[t] = xs + tt * nb; mp[t] = xsum + tt * nb;
+    #pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < rows; r++) {
+        for (int64_t b = 0; b < nb; b++) {
+            const float *x = w + r * n_in + b * QK;
+            double amax = 0.0;
+            for (int g = 0; g < QK; g++) { double a = fabs((double)x[g]); amax = a > amax ? a : amax; }
+            double best_s = 0.0, best_err = 0.0;
+            for (int c = 0; c < ndiv; c++) {
+                double sc = amax / divs[c];
+                if (sc < 1e-30) sc = 1e-30;
+                double err = 0.0;
+                for (int g = 0; g < QK; g++) {
+                    double q = nearbyint((double)x[g] / sc);
+                    q = q < -8 ? -8 : q > 7 ? 7 : q;
+                    const double d = q * sc - (double)x[g];
+                    err += d * d;
                 }
-                if (kind == 8) tile_q8((const int8_t *)w, S + o * nb, xp, sp, nb, out);
-                else tile_q4(w, S + o * nb, xp, sp, mp, nb, out);
-                for (int t = 0; t < TT && t0 + t < T; t++) Y[(t0 + t) * n_out + o] = out[t];
+                if (c == 0 || err < best_err) { best_err = err; best_s = sc; }
+            }
+            const float s = amax > 0 ? (float)best_s : 0.0f;
+            scales[r * nb + b] = s;
+            const float safe = s > 0 ? s : 1.0f;
+            uint8_t *o = data + r * (n_in / 2) + b * (QK / 2);
+            for (int j = 0; j < QK / 2; j++) {
+                int lo = (int)nearbyintf(x[j] / safe), hi = (int)nearbyintf(x[j + QK / 2] / safe);
+                lo = lo < -8 ? -8 : lo > 7 ? 7 : lo;
+                hi = hi < -8 ? -8 : hi > 7 ? 7 : hi;
+                o[j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
             }
         }
-        free(xq);
-        free(xs);
-        return;
     }
-#endif
-    #pragma omp parallel for schedule(static)
-    for (int64_t o = 0; o < n_out; o++) {
-        const uint8_t *w = (const uint8_t *)W + o * row_bytes;
-        for (int64_t t = 0; t < T; t++) {
-            Y[t * n_out + o] = kind == 8
-                ? dot_q8((const int8_t *)w, S + o * nb, xq + t * n_in, xs + t * nb, nb)
-                : dot_q4(w, S + o * nb, xq + t * n_in, xs + t * nb, xsum + t * nb, nb);
-        }
-    }
-    free(xq);
-    free(xs);
+}
+
+/* Grouped matmul: G independent problems Y_g (T_g, n_out) = X_g (T_g, n_in) @ W_g.T
+   with equal shapes, in ONE parallel region. Mixture-of-Experts layers use it to
+   run every selected expert of a layer at once, instead of one call per expert. */
+void llmos_grouped_matmul(int kind, int64_t G, const void *const *W, const float *const *S,
+                          const float *const *X, float *const *Y, const int64_t *T,
+                          int64_t n_out, int64_t n_in) {
+    prep_t *p = (prep_t *)malloc((size_t)G * sizeof(prep_t));
+    for (int64_t g = 0; g < G; g++) prep_init(&p[g], kind, X[g], T[g], n_in);
+    const int64_t row_bytes = kind == 8 ? n_in : n_in / 2, nb = n_in / QK;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int64_t g = 0; g < G; g++)
+        for (int64_t o = 0; o < n_out; o++)
+            row_out(kind, (const uint8_t *)W[g] + o * row_bytes, S[g] + o * nb, &p[g],
+                    Y[g] + o, n_out);
+    for (int64_t g = 0; g < G; g++) prep_free(&p[g]);
+    free(p);
 }
 
 void llmos_q8_matmul(const int8_t *W, const float *S, const float *X, float *Y,
@@ -556,6 +630,8 @@ def _setup(lib: ctypes.CDLL) -> None:
     lib.llmos_set_threads.argtypes = [ctypes.c_int]
     lib.llmos_get_threads.restype = ctypes.c_int
     lib.llmos_f32_matmul.argtypes = [p, p, p, i64, i64, i64]
+    lib.llmos_quantize_q4.argtypes = [p, i64, i64, p, ctypes.c_int, p, p]
+    lib.llmos_grouped_matmul.argtypes = [ctypes.c_int, i64, p, p, p, p, p, i64, i64]
     if hasattr(lib, "llmos_f16_matmul"):
         lib.llmos_f16_matmul.argtypes = [p, p, p, i64, i64, i64]
 
@@ -619,6 +695,26 @@ def matmul(x: np.ndarray, kind: str, data: np.ndarray, scales: np.ndarray | None
     else:
         return None
     return y
+
+
+def grouped_matmul(kind: str, weights: list, scales: list, xs: list) -> list | None:
+    """Several independent (T_g, n_in) @ W_g.T products with identical weight
+    shapes in one native call. Returns None if no native kernel applies."""
+    lib = get()
+    if lib is None or kind not in ("q8", "q4") or not weights:
+        return None
+    G = len(weights)
+    n_out = weights[0].shape[0]
+    xs = [np.ascontiguousarray(x, dtype=np.float32) for x in xs]
+    n_in = xs[0].shape[1]
+    if n_in % 32 or any(not w.flags.c_contiguous for w in weights):
+        return None
+    ys = [np.empty((x.shape[0], n_out), dtype=np.float32) for x in xs]
+    arr = lambda items: (ctypes.c_void_p * G)(*[a.ctypes.data for a in items])
+    T = (ctypes.c_int64 * G)(*[x.shape[0] for x in xs])
+    lib.llmos_grouped_matmul(8 if kind == "q8" else 4, G, arr(weights), arr(scales), arr(xs),
+                             arr(ys), T, n_out, n_in)
+    return ys
 
 
 # ---------------------------------------------------------------- BLAS threads

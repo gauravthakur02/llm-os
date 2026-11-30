@@ -109,6 +109,20 @@ therefore runs every matmul in our kernels with OpenBLAS limited to one thread
 (via `openblas_set_num_threads`, found in `/proc/self/maps`). OpenBLAS gets all
 threads back for f32 prefill.
 
+## Mixture-of-Experts
+
+`Block` replaces the MLP with a router (kept in f32: it decides which weights
+are read at all) and `num_experts` SwiGLU experts. Per token, it takes a softmax
+over the router logits, picks the top-k experts, and renormalizes their weights
+for Mixtral and Qwen3-MoE but not OLMoE. The NumPy backend groups tokens by
+expert and runs every selected expert of a layer through two
+`llmos_grouped_matmul` calls: gate+up for all experts at once, then down. One
+OpenMP region covers (expert, output row) pairs. Outputs are summed in
+expert-index order, so a batch is bit-identical to its tokens run one at a time,
+which keeps speculative decoding exact. The planner counts total parameters for
+memory and active parameters for speed. When the model exceeds RAM, it charges
+disk reads only for the non-resident share of the active experts.
+
 ## Speculative decoding
 
 `speculative.py` implements the speculative-sampling rule. A drafter proposes

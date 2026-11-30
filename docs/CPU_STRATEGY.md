@@ -122,12 +122,32 @@ free text and code, with greedy output bit-identical to plain decoding. Findings
 Next for this bet: cut per-draft-token overhead (move the per-layer glue into C,
 or use a shallower draft model), and draft *trees* instead of single sequences.
 
+**Step 3, Mixture-of-Experts: done for models that fit in RAM.** OLMoE-1B-7B
+(6.9B total, 1.2B active) decodes at 16.8 tok/s (q8) and 17.6 tok/s (q4) on the
+4-vCPU VM, against 5.3 / 6.7 tok/s for a dense model of identical size: **2.6–3.2x
+at equal model size**. It matches `transformers` exactly in f32 on real weights.
+Findings:
+- Per-expert kernel calls (465 per token) cost ~1/3 of decode time. A grouped
+  kernel runs all selected experts of a layer in 2 calls, and q8 expert weights
+  then stream at ~27 GB/s, near this VM's bandwidth.
+- q4 experts are compute-bound on 4 cores (~13.5 GB/s), so q4 is barely faster
+  than q8 here. On machines with more cores per GB/s it should pull ahead.
+- Routing is skewed: the top 8 of 64 experts per layer take ~30% of routings.
+  That favours page-cache residency when the model exceeds RAM.
+- MoE prefill is costlier per token than dense: a short prompt touches nearly
+  every expert. Grouping raised it from 5 to 9.3 tok/s.
+- Speculative decoding helps less (copy task 1.7–1.9x vs 2.6–2.9x dense), because
+  verification reads the union of the draft tokens' experts. The n-gram drafter
+  now backs off after failures and needs 3-token matches on MoE targets.
+- Not yet verified: running a model *larger* than RAM. The planner's estimate
+  (Qwen3-30B-A3B q4 on 15 GB: ~2.7 tok/s) needs a machine and disk to confirm.
+
 ## 5. Plan with go/no-go gates
 
 | step | work | gate |
 |---|---|---|
 | 1 ✅ | Tile kernels so cost(T=8) ≤ 2x cost(T=1) for q8/q4 | reached 1.6–1.9x at T=4, 2.1–3.3x at T=8 |
 | 2 ✅ | Speculative decoding: prompt-lookup, draft-model and hybrid drafters, KV rollback | ≥1.5x decode with bit-identical greedy output: met on copy-heavy tasks (2.7–3.2x), 1.2–1.4x on free text/code |
-| 3 | MoE support (Qwen-MoE / Mixtral layouts), experts mmap'd, hot experts kept resident | 30B-A3B-class model at >5 tok/s on a 32 GB desktop |
+| 3 ✅ (in-RAM) | MoE support (OLMoE, Qwen3-MoE, Mixtral), grouped expert kernels, experts mmap'd | OLMoE-7B 2.6–3.2x faster than a dense model of the same size; 30B-A3B on a 32 GB desktop still to verify |
 | 4 | Ternary + 2-bit LUT kernels; load a published ternary model | ≥2x tokens/s vs q4 at matched quality |
 | 5 | Research: CPU-native recipe at small scale | better perplexity-per-byte than dense q4 |

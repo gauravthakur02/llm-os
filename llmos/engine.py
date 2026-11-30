@@ -146,8 +146,11 @@ def make_drafter(engine: "Engine", kind: str, sampling: SamplingParams | None = 
     """
     from . import speculative as sp
     sampling = sampling or SamplingParams()
+    # MoE targets: verifying a draft reads the union of its tokens' experts, so a
+    # failed guess costs several plain tokens; only draft on stronger matches.
+    n_min = 3 if engine.cfg.is_moe else 2
     if kind == "ngram":
-        return sp.NgramDrafter(k=k or 6)
+        return sp.NgramDrafter(k=k or 6, n_min=n_min)
     if kind == "layers":
         L = engine.cfg.num_hidden_layers
         keep = max(1, round(L * (1 - skip_fraction)))
@@ -160,7 +163,7 @@ def make_drafter(engine: "Engine", kind: str, sampling: SamplingParams | None = 
         if d.cfg.vocab_size > engine.cfg.vocab_size:
             raise ValueError("draft model vocabulary is larger than the target's")
         md = sp.ModelDrafter(d.model, sampling, k=k or 4)
-        return md if kind == "model" else sp.HybridDrafter(sp.NgramDrafter(k=k or 6), md)
+        return md if kind == "model" else sp.HybridDrafter(sp.NgramDrafter(k=k or 6, n_min=n_min), md)
     raise ValueError(f"unknown drafter {kind!r}")
 
 

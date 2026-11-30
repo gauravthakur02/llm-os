@@ -64,8 +64,10 @@ def cmd_plan(a) -> None:
     if a.model and not a.preset:
         from .engine import with_checkpoint_quant
         kw = with_checkpoint_quant(a.model, kw)
+    moe = (f", MoE: {cfg.num_experts_per_tok} of {cfg.num_experts} experts, "
+           f"{cfg.active_params() / 1e9:.2f}B active per token" if cfg.is_moe else "")
     print(f"Model        : {a.preset or a.model} ({cfg.total_params() / 1e9:.2f}B params, "
-          f"{cfg.num_hidden_layers} layers)")
+          f"{cfg.num_hidden_layers} layers{moe})")
     print(make_plan(cfg, hw, **kw).describe())
 
 

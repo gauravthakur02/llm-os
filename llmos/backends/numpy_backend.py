@@ -68,13 +68,37 @@ class NumpyBackend:
         if norm:
             w /= w.sum(axis=-1, keepdims=True)
         out = np.zeros_like(h)
-        for e in np.unique(idx):
-            rows, slot = np.nonzero(idx == e)
-            g, u, d = experts[e]
-            x = h[rows]
-            y = self.linear(self.silu_mul(self.linear(x, g), self.linear(x, u)), d)
+        used = np.unique(idx)
+        sel = [np.nonzero(idx == e) for e in used]          # (rows, slot) per expert
+        ys = self._experts_grouped([experts[e] for e in used], [h[r] for r, _ in sel])
+        if ys is None:  # no native kernel for this format: one expert at a time
+            ys = []
+            for e, (rows, _) in zip(used, sel):
+                g, u, d = experts[e]
+                x = h[rows]
+                ys.append(self.linear(self.silu_mul(self.linear(x, g), self.linear(x, u)), d))
+        for (rows, slot), y in zip(sel, ys):                 # expert-index order
             out[rows] += w[rows, slot][:, None] * y
         return out, idx
+
+    def _experts_grouped(self, chosen: list, xs: list):
+        """All chosen experts in two native calls: gate+up together, then down."""
+        kinds = {m.qt.kind for ex in chosen for m in ex}
+        if len(kinds) != 1 or any(m.bias is not None for ex in chosen for m in ex):
+            return None
+        kind = kinds.pop()
+        if kind not in ("q8", "q4"):
+            return None
+        kernels.set_blas_threads(1)
+        gu = kernels.grouped_matmul(kind, [ex[i].qt.data for i in (0, 1) for ex in chosen],
+                                    [ex[i].qt.scales for i in (0, 1) for ex in chosen],
+                                    xs + xs)
+        if gu is None:
+            return None
+        n = len(chosen)
+        mids = [self.silu_mul(gu[j], gu[n + j]) for j in range(n)]
+        return kernels.grouped_matmul(kind, [ex[2].qt.data for ex in chosen],
+                                      [ex[2].qt.scales for ex in chosen], mids)
 
     def vector(self, a) -> np.ndarray:
         return np.asarray(a, dtype=np.float32)

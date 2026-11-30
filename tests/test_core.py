@@ -274,3 +274,15 @@ def test_torch_backend_matches_numpy():
         mm.make_gpu_backend = orig
     cos = (got * ref).sum() / np.linalg.norm(got) / np.linalg.norm(ref)
     assert cos > 0.97
+
+
+@pytest.mark.parametrize("kind", ["q8", "q4"])
+def test_grouped_matmul_matches_separate_calls(kind):
+    if kernels.get() is None:
+        pytest.skip("no C compiler")
+    rng = np.random.default_rng(9)
+    qts = [quantize(rng.standard_normal((48, 128)).astype(np.float32), kind) for _ in range(5)]
+    xs = [rng.standard_normal((t, 128)).astype(np.float32) for t in (1, 3, 2, 8, 1)]
+    ys = kernels.grouped_matmul(kind, [q.data for q in qts], [q.scales for q in qts], xs)
+    for q, x, y in zip(qts, xs, ys):
+        np.testing.assert_array_equal(y, kernels.matmul(x, kind, q.data, q.scales, GROUP))

@@ -76,8 +76,20 @@ def quantize(w: np.ndarray, kind: str) -> QTensor:
     else:
         data = np.empty((out, n_in // 2), dtype=np.uint8)
     step = max(1, (1 << 22) // n_in)  # ~4M weights per chunk bounds peak memory
+    lib = None
+    if kind == "q4":
+        from . import kernels  # the native version of the same search is ~50x faster
+        lib = kernels.get()
+        divs = np.ascontiguousarray(Q4_SCALE_DIVISORS, dtype=np.float64)
     for r in range(0, out, step):
-        d, s = _quantize_rows(np.asarray(w[r:r + step], dtype=np.float32), kind)
+        chunk = np.ascontiguousarray(w[r:r + step], dtype=np.float32)
+        if lib is not None:
+            d = data[r:r + step]
+            s = scales[r:r + step]
+            lib.llmos_quantize_q4(chunk.ctypes.data, chunk.shape[0], n_in, divs.ctypes.data,
+                                  len(divs), d.ctypes.data, s.ctypes.data)
+            continue
+        d, s = _quantize_rows(chunk, kind)
         data[r:r + step], scales[r:r + step] = d, s
     return QTensor(kind, shape, data, scales)
 

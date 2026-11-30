@@ -31,6 +31,7 @@ runtime *can* do is attack both sides of that fraction, and that is what llm-os 
 | Fewer bytes per weight | q8 (9 bits) and q4 (5 bits), including scales block quantization | 3.6–6.4x less to read than f32 |
 | Read them efficiently | integer-SIMD kernels (AVX-512 VNNI, AVX2/AVX-VNNI, ARM dotprod) compiled with `-march=native` on first use, OpenMP across cores | ~25–30 GB/s from DRAM on a 4-core VM |
 | Read them less often | exact speculative decoding: draft cheaply, verify several tokens per pass | up to 3.2x decode on copy-heavy tasks, ~1.2–1.4x elsewhere |
+| Read fewer of them | Mixture-of-Experts: each token runs 8 of 64 experts | OLMoE-7B 3.2x faster than a dense model of the same size |
 | Use the fastest memory | put as many layers as fit on the GPU (VRAM is 5–30x faster than RAM), rest on CPU | the planner computes the split |
 | Don't waste memory | memory-mapped weights, one-tensor-at-a-time conversion, f16 KV cache | models bigger than RAM still *run* (streamed from disk, slowly) |
 | Tune the OS | pin to physical cores, keep BLAS threads off the cores the kernels use, mlock, mmap advice, `system/tune-linux.sh` | removes 2–100x slowdowns from contention |
@@ -71,6 +72,43 @@ the speedup gets to the byte ratio. On this 4-core VM q4 is partly compute-bound
 `transformers` for f16/q8/q4 and for mixed CPU+GPU layer splits, **but only by running
 it on CPU** — no GPU was available while building this. Run
 `tests/test_real_model.py` on a GPU machine to confirm it there.
+
+## Mixture-of-Experts: big models at small-model speed
+
+An MoE layer holds many expert MLPs, and a router sends each token to only a
+few of them. Memory scales with *total* parameters, decode speed with *active*
+parameters. CPUs have cheap capacity and scarce bandwidth, which is exactly that
+trade, so **MoE is the natural CPU architecture.**
+
+OLMoE-1B-7B (6.9B total, 1.2B active: 8 of 64 experts per token), 4-vCPU VM, no GPU.
+The dense twin has the same 6.9B parameters, all of them used for every token,
+on the same kernels:
+
+| | OLMoE-1B-7B | dense twin (same size) | MoE speedup |
+|---|---|---|---|
+| q8 decode | **16.8 tok/s** (perplexity 9.37) | 5.3 tok/s | 3.2x |
+| q4 decode | **17.6 tok/s** (perplexity 10.13) | 6.7 tok/s | 2.6x |
+
+- **Correctness:** truncated to 4 layers, llmos matches Hugging Face `transformers`
+  on the real weights exactly in f32 (KL 0.00000, 100% top-1), with KL 0.0045 at q8.
+- **Speed:** each token reads only its experts. All of a layer's selected experts
+  run in two native calls (`llmos_grouped_matmul`) instead of 24.
+- **Expert usage is skewed:** the 8 busiest of 64 experts take 30% of routings.
+  With pre-converted checkpoints, a model larger than RAM still runs: weights are
+  memory-mapped, the OS keeps hot experts resident, and each token pulls only
+  the missing share of *its* experts from disk. That is untested on a
+  larger-than-RAM model here (the planner estimates Qwen3-30B-A3B at q4 on this
+  15 GB machine at ~2.7 tok/s).
+- Supported: OLMoE, Qwen3-MoE, Mixtral (and dense Qwen3). `llmos plan --preset
+  qwen3-30b-a3b` shows total vs active parameters.
+- **Speculative decoding on MoE helps less:** verifying k drafts reads the union of
+  their experts. The copy task gives 1.7–1.9x (2.6–2.9x on dense models); free text
+  and code give 0.9–1.0x. So enable `--draft ngram` for copy-heavy work only.
+
+```bash
+llmos convert models/olmoe models/olmoe-q4 --quant q4   # once; then loads are a pure mmap
+llmos run models/olmoe-q4 -p "The three most important inventions are"
+```
 
 ## Speculative decoding: several tokens per pass over the weights
 
@@ -154,16 +192,16 @@ print(r.decode_tok_s)
 
 ## Supported models
 
-Decoder-only transformers with the Llama layout: **Llama 1/2/3.x** (including Llama 3
-RoPE scaling), **Mistral**, **Qwen2/2.5** (attention biases), tied or untied
-embeddings, grouped-query attention. Weights in safetensors (F32/F16/BF16, sharded or
-not). Other architectures (Qwen3, Gemma, Phi, MoE models) are not supported yet and
-are rejected with a clear error.
+Dense: **Llama 1/2/3.x** (including Llama 3 RoPE scaling), **Mistral**, **Qwen2/2.5**
+(attention biases), **Qwen3** (per-head q/k norm). Mixture-of-Experts: **OLMoE**,
+**Qwen3-MoE**, **Mixtral**. Tied or untied embeddings, grouped-query attention.
+Weights in safetensors (F32/F16/BF16, sharded or not). Other architectures (Gemma,
+Phi, DeepSeek-MoE with shared experts) are rejected with a clear error.
 
 ## Tests
 
 ```bash
-pytest                                                    # 45 tests, no downloads
+pytest                                                    # 59 tests, no downloads
 LLMOS_TEST_MODEL=models/smollm2 pytest tests/test_real_model.py  # vs transformers (+GPU)
 LLMOS_KERNEL_FLAGS="-O3 -fopenmp" pytest                  # exercise portable C kernels
 ```
@@ -193,5 +231,6 @@ docs/ARCHITECTURE.md   design and roadmap
 
 See [docs/CPU_STRATEGY.md](docs/CPU_STRATEGY.md) for the CPU plan and its
 measurements, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap). Next:
-cheaper drafting (Python overhead dominates small draft models), Mixture-of-Experts
-support, sub-4-bit lookup-table kernels, and batching multiple requests.
+moving the per-layer Python glue into C (~20% of MoE decode time, and most of a
+small draft model's cost), a faster q4 unpack (q4 experts are compute-bound on 4
+cores), sub-4-bit lookup-table kernels, and batching multiple requests.

@@ -69,11 +69,34 @@ class NgramDrafter(Drafter):
     propose what followed them. Free to compute; strong whenever output copies
     from input (summaries, edits, code, RAG, repeated names and phrases)."""
 
-    def __init__(self, k: int = 6, n_max: int = 4, n_min: int = 2, **kw):
+    def __init__(self, k: int = 6, n_max: int = 4, n_min: int = 2, backoff_max: int = 16, **kw):
         super().__init__(k=k, **kw)
         self.n_max, self.n_min = n_max, n_min
+        self.backoff_max = backoff_max
+        self._wait = self._backoff = 0
+
+    def reset(self):
+        self._wait = self._backoff = 0
+
+    def feedback(self, proposed, accepted):
+        """Back off exponentially after wholly rejected drafts. A failed draft is
+        not free: verification reads extra weights (and, in MoE models, the extra
+        experts the draft tokens route to), so on free-form text it pays to stop
+        guessing until the context starts repeating again."""
+        super().feedback(proposed, accepted)
+        if proposed and accepted == 0:
+            self._backoff = min(self.backoff_max, max(1, 2 * self._backoff))
+            self._wait = self._backoff
+        elif accepted:
+            self._backoff = 0
 
     def propose(self, history, k):
+        if self._wait > 0:
+            self._wait -= 1
+            return [], None
+        return self._lookup(history, k)
+
+    def _lookup(self, history, k):
         h = np.asarray(history, dtype=np.int64)
         L = len(h)
         for n in range(min(self.n_max, L - 1), self.n_min - 1, -1):
