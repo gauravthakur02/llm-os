@@ -54,10 +54,28 @@ class RandomSource:
     def get(self, name: str) -> np.ndarray:
         shape = self.shapes[name]
         if name.endswith("norm.weight"):
+            if "q_norm" in name or "k_norm" in name:  # non-trivial, so tests see them
+                rng = np.random.default_rng([self.seed, zlib.crc32(name.encode())])
+                return (1.0 + 0.2 * rng.standard_normal(shape)).astype(np.float32)
             return np.ones(shape, np.float32)
+        if name.endswith(".gate.weight"):  # router: spread-out logits
+            rng = np.random.default_rng([self.seed, zlib.crc32(name.encode())])
+            return rng.standard_normal(shape, dtype=np.float32) * 0.5
         rng = np.random.default_rng([self.seed, zlib.crc32(name.encode())])
         std = 0.02 if len(shape) == 2 else 0.01
         return (rng.standard_normal(shape, dtype=np.float32) * std)
+
+
+def moe_names(cfg: ModelConfig, layer: int) -> tuple[str, list[tuple[str, str, str]]]:
+    """Router name and (gate, up, down) weight names of every expert in a layer."""
+    p = f"model.layers.{layer}."
+    if cfg.architecture == "MixtralForCausalLM":
+        b = p + "block_sparse_moe."
+        return b + "gate.weight", [(b + f"experts.{e}.w1.weight", b + f"experts.{e}.w3.weight",
+                                    b + f"experts.{e}.w2.weight") for e in range(cfg.num_experts)]
+    b = p + "mlp."
+    return b + "gate.weight", [tuple(b + f"experts.{e}.{n}_proj.weight" for n in ("gate", "up", "down"))
+                               for e in range(cfg.num_experts)]
 
 
 def hf_weight_shapes(cfg: ModelConfig) -> dict[str, tuple[int, ...]]:
@@ -75,9 +93,22 @@ def hf_weight_shapes(cfg: ModelConfig) -> dict[str, tuple[int, ...]]:
             s[p + "self_attn.q_proj.bias"] = (cfg.q_dim,)
             s[p + "self_attn.k_proj.bias"] = (cfg.kv_dim,)
             s[p + "self_attn.v_proj.bias"] = (cfg.kv_dim,)
-        s[p + "mlp.gate_proj.weight"] = (i, h)
-        s[p + "mlp.up_proj.weight"] = (i, h)
-        s[p + "mlp.down_proj.weight"] = (h, i)
+        if cfg.qk_norm == "full":
+            s[p + "self_attn.q_norm.weight"] = (cfg.q_dim,)
+            s[p + "self_attn.k_norm.weight"] = (cfg.kv_dim,)
+        elif cfg.qk_norm == "head":
+            s[p + "self_attn.q_norm.weight"] = (cfg.head_dim,)
+            s[p + "self_attn.k_norm.weight"] = (cfg.head_dim,)
+        if cfg.is_moe:
+            mi = cfg.moe_intermediate_size
+            router, experts = moe_names(cfg, l)
+            s[router] = (cfg.num_experts, h)
+            for g, u, d in experts:
+                s[g], s[u], s[d] = (mi, h), (mi, h), (h, mi)
+        else:
+            s[p + "mlp.gate_proj.weight"] = (i, h)
+            s[p + "mlp.up_proj.weight"] = (i, h)
+            s[p + "mlp.down_proj.weight"] = (h, i)
     s["model.norm.weight"] = (h,)
     if not cfg.tie_word_embeddings:
         s["lm_head.weight"] = (cfg.vocab_size, h)
@@ -89,9 +120,12 @@ class Block:
         p = f"model.layers.{idx}."
         self.be, self.cfg = be, cfg
 
+        def mat(name, bias_name=None):
+            b = src.get(bias_name) if bias_name and bias_name in src else None
+            return be.linear_weight(as_qtensor(src.get(name), kind), b)
+
         def lin(name, bias=False):
-            b = src.get(p + name + ".bias") if bias and (p + name + ".bias") in src else None
-            return be.linear_weight(as_qtensor(src.get(p + name + ".weight"), kind), b)
+            return mat(p + name + ".weight", p + name + ".bias" if bias else None)
 
         self.attn_norm = be.vector(src.get(p + "input_layernorm.weight"))
         self.ffn_norm = be.vector(src.get(p + "post_attention_layernorm.weight"))
@@ -99,20 +133,60 @@ class Block:
         self.wk = lin("self_attn.k_proj", True)
         self.wv = lin("self_attn.v_proj", True)
         self.wo = lin("self_attn.o_proj")
-        self.wg = lin("mlp.gate_proj")
-        self.wu = lin("mlp.up_proj")
-        self.wd = lin("mlp.down_proj")
+        self.q_norm = self.k_norm = None
+        if cfg.qk_norm != "none":
+            self.q_norm = be.vector(src.get(p + "self_attn.q_norm.weight"))
+            self.k_norm = be.vector(src.get(p + "self_attn.k_norm.weight"))
+        if cfg.is_moe:
+            router, experts = moe_names(cfg, idx)
+            # Routing decides which weights are read at all; keep it in f32.
+            r = src.get(router)
+            r = dequantize(r) if isinstance(r, QTensor) else np.asarray(r, np.float32)
+            self.router = be.router_weight(r)
+            self.experts = [(mat(g), mat(u), mat(d)) for g, u, d in experts]
+            self.expert_counts = np.zeros(cfg.num_experts, dtype=np.int64)
+        else:
+            self.wg = lin("mlp.gate_proj")
+            self.wu = lin("mlp.up_proj")
+            self.wd = lin("mlp.down_proj")
         self.kv = be.alloc_kv(max_seq, cfg.num_key_value_heads, cfg.head_dim)
+
+    def linears(self) -> list:
+        mats = [self.wq, self.wk, self.wv, self.wo]
+        if self.cfg.is_moe:
+            return mats + [m for ex in self.experts for m in ex]
+        return mats + [self.wg, self.wu, self.wd]
+
+    def _qk(self, y, norm, n_heads):
+        cfg, be = self.cfg, self.be
+        if cfg.qk_norm == "full":
+            y = be.rmsnorm(y, norm, cfg.rms_norm_eps)
+        elif cfg.qk_norm == "head":
+            T = y.shape[0]
+            y = be.rmsnorm(y.reshape(T, n_heads, cfg.head_dim), norm,
+                           cfg.rms_norm_eps).reshape(T, n_heads * cfg.head_dim)
+        return y
 
     def forward(self, x, pos: int):
         be, cfg = self.be, self.cfg
         h = be.rmsnorm(x, self.attn_norm, cfg.rms_norm_eps)
-        q = be.rope(be.linear(h, self.wq), cfg.num_attention_heads, pos)
-        k = be.rope(be.linear(h, self.wk), cfg.num_key_value_heads, pos)
+        q = be.linear(h, self.wq)
+        k = be.linear(h, self.wk)
         v = be.linear(h, self.wv)
+        if cfg.clip_qkv is not None:
+            c = cfg.clip_qkv
+            q, k, v = q.clip(-c, c), k.clip(-c, c), v.clip(-c, c)
+        q = be.rope(self._qk(q, self.q_norm, cfg.num_attention_heads), cfg.num_attention_heads, pos)
+        k = be.rope(self._qk(k, self.k_norm, cfg.num_key_value_heads), cfg.num_key_value_heads, pos)
         a = be.attention(q, k, v, self.kv, pos)
         x = be.add(x, be.linear(a, self.wo))
         h = be.rmsnorm(x, self.ffn_norm, cfg.rms_norm_eps)
+        if cfg.is_moe:
+            out, chosen = be.moe(h, self.router, self.experts, cfg.num_experts_per_tok,
+                                 cfg.norm_topk_prob)
+            self.expert_counts += np.bincount(np.asarray(chosen).reshape(-1),
+                                              minlength=cfg.num_experts)
+            return be.add(x, out)
         m = be.silu_mul(be.linear(h, self.wg), be.linear(h, self.wu))
         return be.add(x, be.linear(m, self.wd))
 
@@ -198,6 +272,11 @@ class Model:
             return sum(t.numel() * t.element_size() for t in (lin.w, lin.scales) if t is not None)
         total = nbytes(self.lm_head)
         for blk in self.blocks:
-            for lin in (blk.wq, blk.wk, blk.wv, blk.wo, blk.wg, blk.wu, blk.wd):
+            for lin in blk.linears()[:4]:
                 total += nbytes(lin)
+            if self.cfg.is_moe:  # only the chosen experts are read
+                ex = sum(nbytes(m) for m in blk.experts[0])
+                total += self.cfg.num_experts_per_tok * ex
+            else:
+                total += sum(nbytes(m) for m in blk.linears()[4:])
         return total

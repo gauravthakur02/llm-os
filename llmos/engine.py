@@ -180,8 +180,12 @@ def convert(src_dir: str | Path, dst_dir: str | Path, quant: str,
     shapes: dict = {}
     qmap: dict[str, str] = {}
     names = [n for n in expected if n in ckpt]
+    routers = {n for n in names if n.endswith(".gate.weight")}  # MoE routers stay f32
     for n in names:
         shape = expected[n]
+        if n in routers:
+            shapes[n] = (np.float32, shape)
+            continue
         k = table_kind(quant) if n in ("model.embed_tokens.weight", "lm_head.weight") else quant
         if len(shape) == 2 and can_quantize(shape) and k in ("q8", "q4"):
             qmap[n] = k

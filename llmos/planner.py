@@ -80,8 +80,11 @@ def _fmt_speed(tok_s: float) -> str:
     return f"~{tok_s:.2f} tokens/s (~{1 / tok_s:.0f} s per token)"
 
 
-def _layer_bytes(cfg: ModelConfig, kind: str) -> float:
-    return cfg.layer_matrix_params() * BYTES_PER_WEIGHT[kind] + 2 * cfg.hidden_size * 4
+def _layer_bytes(cfg: ModelConfig, kind: str, active: bool = False) -> float:
+    """Bytes a layer occupies, or (active=True) bytes one token reads from it.
+    They differ for Mixture-of-Experts layers, where a token uses k of n experts."""
+    params = cfg.layer_active_params() if active else cfg.layer_matrix_params()
+    return params * BYTES_PER_WEIGHT[kind] + 2 * cfg.hidden_size * 4
 
 
 def _head_bytes(cfg: ModelConfig, kind: str) -> float:
@@ -144,14 +147,22 @@ def make_plan(cfg: ModelConfig, hw: Hardware, *, ctx: int = 2048, prefer: str = 
 
     def decode_time(k: str, streaming: bool) -> float:
         cpu_bw = (hw.cpu.bandwidth_gbs or 20.0) * 1e9 * CPU_EFFICIENCY[k]
-        read_cpu = n_cpu * _layer_bytes(cfg, k) + (
+        read_cpu = n_cpu * _layer_bytes(cfg, k, active=True) + (
             _head_bytes(cfg, k) if ngl == 0 else 0)
         t = read_cpu / cpu_bw + n_cpu * LAYER_OVERHEAD_S["cpu"]
-        if streaming:  # bytes that don't fit in RAM come from disk every token
-            t += max(0.0, cpu_bytes(k) - ram_budget) / (DISK_BW_GBS * 1e9)
+        if streaming:
+            if cfg.is_moe:
+                # A token reads only its experts; the page cache keeps most of the
+                # model resident, so only the non-resident share of *those* bytes
+                # comes from disk (assumes uniform expert use; real routing is
+                # skewed toward hot experts, which helps further).
+                miss = max(0.0, 1.0 - ram_budget / cpu_bytes(k))
+                t += read_cpu * miss / (DISK_BW_GBS * 1e9)
+            else:  # a dense model streams everything that does not fit, every token
+                t += max(0.0, cpu_bytes(k) - ram_budget) / (DISK_BW_GBS * 1e9)
         if ngl:
             gpu_bw = gpu.bandwidth_gbs * 1e9 * GPU_EFFICIENCY[gk]
-            t += (ngl * _layer_bytes(cfg, gk) + _head_bytes(cfg, gk)) / gpu_bw
+            t += (ngl * _layer_bytes(cfg, gk, active=True) + _head_bytes(cfg, gk)) / gpu_bw
             t += ngl * LAYER_OVERHEAD_S["gpu"]
         return t
 
@@ -177,10 +188,17 @@ def make_plan(cfg: ModelConfig, hw: Hardware, *, ctx: int = 2048, prefer: str = 
             ck = "q4"
         streaming = cpu_bytes(ck) > ram_budget
         if streaming:
-            notes.append(
-                f"model needs {cpu_bytes(ck) / GiB:.1f} GiB but only {ram_budget / GiB:.1f} GiB "
-                "RAM is free: weights will be memory-mapped and streamed from disk "
-                "(works, but slow; more RAM or a GPU is the real fix)")
+            if cfg.is_moe:
+                notes.append(
+                    f"MoE model needs {cpu_bytes(ck) / GiB:.1f} GiB, {ram_budget / GiB:.1f} GiB "
+                    "free: experts are memory-mapped and the OS keeps the most-used ones "
+                    "in RAM; each token reads only its experts, so streaming stays usable. "
+                    "Pre-convert with `llmos convert` so experts load straight from disk")
+            else:
+                notes.append(
+                    f"model needs {cpu_bytes(ck) / GiB:.1f} GiB but only {ram_budget / GiB:.1f} GiB "
+                    "RAM is free: weights will be memory-mapped and streamed from disk "
+                    "(works, but slow; more RAM or a GPU is the real fix)")
 
     if threads is None:
         threads = max(1, hw.cpu.physical_cores)

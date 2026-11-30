@@ -68,6 +68,24 @@ class TorchBackend:
         return Linear(qt.kind, qt.shape, self._t(qt.data),
                       self._t(qt.scales, self.dtype), b)
 
+    def router_weight(self, w: np.ndarray):
+        return self._t(w, self.torch.float32)
+
+    def moe(self, h, router, experts: list, top_k: int, norm: bool):
+        torch = self.torch
+        p = torch.softmax(h.float() @ router.T, dim=-1)
+        w, idx = torch.topk(p, top_k, dim=-1)
+        if norm:
+            w = w / w.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(h)
+        for e in idx.unique().tolist():
+            rows, slot = (idx == e).nonzero(as_tuple=True)
+            g, u, d = experts[e]
+            x = h[rows]
+            y = self.linear(self.silu_mul(self.linear(x, g), self.linear(x, u)), d)
+            out.index_add_(0, rows, w[rows, slot, None].to(self.dtype) * y)
+        return out, idx.cpu().numpy()
+
     def vector(self, a):
         return self._t(np.asarray(a, np.float32), self.dtype)
 

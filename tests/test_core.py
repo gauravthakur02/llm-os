@@ -94,8 +94,15 @@ def reference_forward(cfg: ModelConfig, src, tokens):
         def proj(name):
             y = h @ g(p + f"self_attn.{name}.weight").T
             return y + g(p + f"self_attn.{name}.bias") if p + f"self_attn.{name}.bias" in src else y
-        q = rope(proj("q_proj").reshape(T, nh, hd))
-        k = rope(proj("k_proj").reshape(T, nkv, hd))
+        q, k = proj("q_proj"), proj("k_proj")
+        if cfg.qk_norm == "full":
+            q = norm(q, g(p + "self_attn.q_norm.weight"))
+            k = norm(k, g(p + "self_attn.k_norm.weight"))
+        q, k = q.reshape(T, nh, hd), k.reshape(T, nkv, hd)
+        if cfg.qk_norm == "head":
+            q = norm(q, g(p + "self_attn.q_norm.weight"))
+            k = norm(k, g(p + "self_attn.k_norm.weight"))
+        q, k = rope(q), rope(k)
         v = proj("v_proj").reshape(T, nkv, hd)
         out = np.zeros((T, nh, hd), np.float32)
         for head in range(nh):
@@ -107,8 +114,27 @@ def reference_forward(cfg: ModelConfig, src, tokens):
             out[:, head] = pr @ v[:, kh]
         x = x + out.reshape(T, -1) @ g(p + "self_attn.o_proj.weight").T
         h = norm(x, g(p + "post_attention_layernorm.weight"))
-        a, b = h @ g(p + "mlp.gate_proj.weight").T, h @ g(p + "mlp.up_proj.weight").T
-        x = x + (a / (1 + np.exp(-a)) * b) @ g(p + "mlp.down_proj.weight").T
+
+        def swiglu(hh, gn, un, dn):
+            a, b = hh @ g(gn).T, hh @ g(un).T
+            return (a / (1 + np.exp(-a)) * b) @ g(dn).T
+
+        if cfg.is_moe:  # plain per-token loop, independent of the engine's batching
+            from llmos.model import moe_names
+            router, experts = moe_names(cfg, l)
+            out = np.zeros_like(h)
+            for t in range(T):
+                z = h[t] @ g(router).T
+                pr = np.exp(z - z.max())
+                pr /= pr.sum()
+                top = np.argsort(-pr)[:cfg.num_experts_per_tok]
+                wts = pr[top] / (pr[top].sum() if cfg.norm_topk_prob else 1.0)
+                for e, wt in zip(top, wts):
+                    out[t] += wt * swiglu(h[t:t + 1], *experts[e])[0]
+            x = x + out
+        else:
+            x = x + swiglu(h, p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight",
+                           p + "mlp.down_proj.weight")
     x = norm(x, g("model.norm.weight"))
     head = g("lm_head.weight") if "lm_head.weight" in src else g("model.embed_tokens.weight")
     return x @ head.T

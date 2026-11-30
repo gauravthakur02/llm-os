@@ -51,6 +51,31 @@ class NumpyBackend:
             qt = QTensor("f32", qt.shape, np.ascontiguousarray(qt.data, dtype=np.float32))
         return Linear(qt, None if bias is None else np.asarray(bias, dtype=np.float32))
 
+    def router_weight(self, w: np.ndarray) -> Linear:
+        return Linear(QTensor("f32", (w.shape[0], w.shape[1]), np.ascontiguousarray(w)), None)
+
+    def moe(self, h: np.ndarray, router: Linear, experts: list, top_k: int, norm: bool):
+        """Route each token to its top-k experts; only those experts' weights are read.
+
+        Every step is row-independent and experts are summed in index order, so a
+        batch gives bit-identical results to its tokens run one at a time."""
+        logits = self.linear(h, router)
+        logits -= logits.max(axis=-1, keepdims=True)
+        p = np.exp(logits)
+        p /= p.sum(axis=-1, keepdims=True)
+        idx = np.argsort(-p, axis=-1, kind="stable")[:, :top_k]
+        w = np.take_along_axis(p, idx, axis=-1)
+        if norm:
+            w /= w.sum(axis=-1, keepdims=True)
+        out = np.zeros_like(h)
+        for e in np.unique(idx):
+            rows, slot = np.nonzero(idx == e)
+            g, u, d = experts[e]
+            x = h[rows]
+            y = self.linear(self.silu_mul(self.linear(x, g), self.linear(x, u)), d)
+            out[rows] += w[rows, slot][:, None] * y
+        return out, idx
+
     def vector(self, a) -> np.ndarray:
         return np.asarray(a, dtype=np.float32)
 
