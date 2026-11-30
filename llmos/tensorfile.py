@@ -46,6 +46,10 @@ class SafetensorsFile:
         self.entries: dict = header
         self._base = 8 + n
         size = os.fstat(self._f.fileno()).st_size
+        need = self._base + max((e["data_offsets"][1] for e in header.values()), default=0)
+        if size < need:
+            raise ValueError(f"{self.path} is truncated ({size} of {need} bytes); "
+                             "the download was probably interrupted")
         self._mm = mmap.mmap(self._f.fileno(), size, access=mmap.ACCESS_READ) if size else None
         if self._mm is not None:
             from . import system
